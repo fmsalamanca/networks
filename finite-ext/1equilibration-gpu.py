@@ -15,7 +15,12 @@ import network_relaxation_gpu as relaxation
 
 OUTPUT_DIR = "output-gpu"
 BROKEN_CONNECTIONS_LOG = os.path.join(OUTPUT_DIR, "broken_connections.txt")
-BFM_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "force-balance"))
+BFM_DATA_DIR = os.path.abspath(
+    os.environ.get(
+        "BFM_DATA_DIR",
+        os.path.join(os.path.dirname(__file__), "..", "force-balance"),
+    )
+)
 BFM_EXTRACTED_TABLES_DIR = os.path.join(BFM_DATA_DIR, "extracted_tables")
 POSITIONS_FILE = "crosslinks-positions.txt"
 CONNECTIONS_FILE = "connected_xlinks.txt"

@@ -1,5 +1,5 @@
+import argparse
 import re
-import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -10,9 +10,9 @@ import numpy as np
 OUTPUT_DIR = Path(__file__).resolve().parent
 
 
-def get_bfm_file():
-    if len(sys.argv) > 1:
-        return Path(sys.argv[1]).resolve()
+def get_bfm_file(bfm_file=None):
+    if bfm_file is not None:
+        return bfm_file.resolve()
 
     for name in ("LastConfig2.bfm", "LastConfig.bfm"):
         candidate = OUTPUT_DIR / name
@@ -105,7 +105,7 @@ def write_extracted_tables(
             return f"{stem}{output_suffix}.{extension}"
         return f"{stem}{output_suffix}"
 
-    with (OUTPUT_DIR / suffixed("system.txt")).open("w") as output:
+    with (output_dir / suffixed("system.txt")).open("w") as output:
         for key, value in metadata_rows:
             output.write(f"{key} = {value}\n")
 
@@ -304,13 +304,21 @@ def write_extracted_tables(
 
 def main():
     start = time.time()
-    bfm_file = get_bfm_file()
-    output_suffix = sys.argv[2] if len(sys.argv) > 2 else ""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("bfm_file", nargs="?", type=Path)
+    parser.add_argument("output_suffix", nargs="?")
+    parser.add_argument("--output-dir", type=Path)
+    args = parser.parse_args()
+
+    bfm_file = get_bfm_file(args.bfm_file)
+    output_suffix = args.output_suffix or ""
     if output_suffix and not output_suffix.startswith("_"):
         output_suffix = f"_{output_suffix}"
     output_dir = (
-        bfm_file.parent
-        if len(sys.argv) > 1
+        args.output_dir.resolve()
+        if args.output_dir
+        else bfm_file.parent
+        if args.bfm_file
         else OUTPUT_DIR
     )
     metadata, bonds, positions = read_bfm_file(bfm_file)
