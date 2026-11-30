@@ -9,7 +9,6 @@ import random
 from matplotlib import pyplot as plt
 
 OUTPUT_DIR = "output-gpu"
-DAMPING_FACTOR = 1.0
 BROKEN_CONNECTIONS_LOG = os.path.join(OUTPUT_DIR, "broken_connections.txt")
 BFM_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "force-balance"))
 BFM_EXTRACTED_TABLES_DIR = os.path.join(BFM_DATA_DIR, "extracted_tables")
@@ -27,13 +26,35 @@ energy_steps = []
 energy_recorded = False
 
 
+@cuda.jit(device=True)
+def BB(normalized_extension):
+    if normalized_extension <= 0.0:
+        return 1.0
+    if normalized_extension >= 1.0:
+        return 0.0
+
+    if normalized_extension < 0.84136:
+        inverse_langevin = (
+            1.31446 * math.tan(1.58986 * normalized_extension)
+            + 0.91209 * normalized_extension
+        )
+    else:
+        inverse_langevin = 1.0 / (1.0 - normalized_extension)
+
+    damping = inverse_langevin
+    if damping > 1.0:
+        damping = 1.0
+    return damping
+
+
 @cuda.jit
 def _relax_step_kernel(
     positions,
     connections,
     row_order,
     box,
-    damping_factor,
+    N,
+    b,
     step_scale,
     new_positions,
 ):
@@ -61,20 +82,19 @@ def _relax_step_kernel(
             delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
             delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
             delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
-            sum_delta0 += delta0
-            sum_delta1 += delta1
-            sum_delta2 += delta2
             if i != conn_val:
+                distance = math.sqrt(delta0**2 + delta1**2 + delta2**2)
+                normalized_extension = distance / (b * N)
+                bond_damping = BB(normalized_extension) * step_scale
+                sum_delta0 += bond_damping * delta0
+                sum_delta1 += bond_damping * delta1
+                sum_delta2 += bond_damping * delta2
                 count += 1
 
     if count > 0:
-        mean_delta0 = sum_delta0 / count
-        mean_delta1 = sum_delta1 / count
-        mean_delta2 = sum_delta2 / count
-        damping_factor *= step_scale
-        new_pos0 = pos0 + damping_factor * mean_delta0
-        new_pos1 = pos1 + damping_factor * mean_delta1
-        new_pos2 = pos2 + damping_factor * mean_delta2
+        new_pos0 = pos0 + sum_delta0 / count
+        new_pos1 = pos1 + sum_delta1 / count
+        new_pos2 = pos2 + sum_delta2 / count
         new_pos0 -= box[0] * math.floor(new_pos0 / box[0])
         new_pos1 -= box[1] * math.floor(new_pos1 / box[1])
         new_pos2 -= box[2] * math.floor(new_pos2 / box[2])
@@ -97,7 +117,7 @@ def _energy_per_row_kernel(positions, connections, box, N, b, row_energies):
     sum_distance_squared = 0.0
     for k in range(1, connections.shape[1]):
         conn_val = connections[row, k]
-        if conn_val >= 0 and conn_val < positions.shape[0]:
+        if conn_val > i and conn_val < positions.shape[0]:
             delta0 = positions[conn_val, 0] - positions[i, 0]
             delta1 = positions[conn_val, 1] - positions[i, 1]
             delta2 = positions[conn_val, 2] - positions[i, 2]
@@ -347,9 +367,8 @@ def func(
     b=2.636,
     N=None,
     tolerance=1e-8,
-    damping_factor=DAMPING_FACTOR,
 ):
-    """Relax the network using one scalar damping factor for every crosslink."""
+    """Relax the network using finite-extensibility damping per chain bond."""
     global energy_recorded
     record_energy = not energy_recorded
     energy_recorded = True
@@ -359,8 +378,6 @@ def func(
         raise ValueError("N must be specified for GPU relaxation.")
     if N <= 0 or b <= 0:
         raise ValueError("N and b must be positive for GPU relaxation.")
-    if not 0.0 <= damping_factor <= 1.0:
-        raise ValueError("damping_factor must be in the interval [0, 1].")
 
     positions = np.ascontiguousarray(positions)
     connections = np.ascontiguousarray(connections)
@@ -387,17 +404,17 @@ def func(
     while step < max_steps:
         step_scale = 1.0
         backtracks = 0
+        row_order = np.random.permutation(connections.shape[0]).astype(np.int32)
         while True:
             next_positions.copy_to_device(device_positions)
-            # Visit every cross-link row once per Monte Carlo step in random order.
-            row_order = np.random.permutation(connections.shape[0]).astype(np.int32)
             device_row_order.copy_to_device(row_order)
             _relax_step_kernel[blocks, threads_per_block](
                 device_positions,
                 device_connections,
                 device_row_order,
                 device_box,
-                damping_factor,
+                N,
+                b,
                 step_scale,
                 next_positions,
             )
@@ -429,9 +446,14 @@ def func(
         if energy_diff < tolerance:
             break
 
+    accumulated_squared_displacements = (
+        2.0 * N * b**2 * current_energy / 3.0
+    )
     print(
         f"Equilibration finished in {step} steps with "
-        f"energy difference={energy_diff:.30f} and final energy={current_energy:.0f}"
+        f"energy difference={energy_diff:.30f}, final energy={current_energy:.0f}, "
+        "and accumulated squared displacements="
+        f"{accumulated_squared_displacements:.8e}"
     )
     return device_positions.copy_to_host()
 
@@ -540,25 +562,27 @@ def connection_table_for_output(connections):
     return ordered + 1
 
 
-def young_modulus_affine(positions, connections, box, N, b=2.636, axis=2):
-    """Return a strand-averaged normalized extension and affine diagnostics.
+def young_modulus_affine(
+    positions, connections, box, N, number_of_chains, b=2.636, axis=2
+):
+    """Return a chain-normalized extension and affine diagnostics.
 
     For each eligible strand, ``r`` is the minimum-image end-to-end vector.
     The first result is
 
-        g_bar = mean(|r|^2 / (N * b^2))
+        g_bar = sum(|r|^2 / (N * b^2)) / number_of_chains
 
     where ``N * b^2`` is the ideal-chain mean-square size. Reciprocal
     connection entries represent one strand, parallel strands retain their
-    multiplicity, and self-links are excluded. Thus ``g_bar`` is a
-    dimensionless per-strand average, not the bulk modulus itself.
+    multiplicity, self-links are excluded, and chains without a qualifying
+    crosslink pair remain in the denominator.
 
     Under the model ``G = g * nu * kBT``, form ``G`` by applying the chosen
     numerical correction to ``g_bar`` and multiplying by ``nu`` (the number
-    density of the same strand population) and ``kBT``. ``dev`` is the
-    strand-averaged deviatoric contribution along ``axis``; ``fmax`` is the
-    maximum residual force magnitude. The return value also includes the
-    number of eligible strand instances.
+    density of the total chain population) and ``kBT``. ``dev`` is the
+    similarly chain-normalized deviatoric contribution along ``axis``;
+    ``fmax`` is the maximum residual force magnitude. The return value also
+    includes the number of eligible strand instances.
     """
     k = 1.0 / (N * b**2)  # inverse ideal-chain mean-square size
     if axis not in (0, 1, 2):
@@ -625,7 +649,7 @@ def young_modulus_affine(positions, connections, box, N, b=2.636, axis=2):
     )
     sum_r2, sum_s, fmax = totals.copy_to_host()
 
-    g_bar = k * sum_r2 / pair_count
+    g_bar = k * sum_r2 / number_of_chains
     print(
         pair_count,
         "strands, k =",
@@ -636,7 +660,7 @@ def young_modulus_affine(positions, connections, box, N, b=2.636, axis=2):
         g_bar,
     )
 
-    dev = 0.5 * k * sum_s / pair_count  # tensión desviadora (debe ser ~0)
+    dev = 0.5 * k * sum_s / number_of_chains  # tensión desviadora (debe ser ~0)
     return g_bar, dev, fmax, pair_count
 
 ###################################################
@@ -655,6 +679,7 @@ box_z                   = params["box_z"]
 number_of_linear_chains = params["number_of_linear_chains"]
 number_of_crosslinkers  = params["number_of_crosslinkers"]
 chainLength             = params["chainLength"]
+functionality           = params["functionality"]
 #mcs                     = params["mcs"]
 
 positions = np.loadtxt(POSITIONS_FILE, delimiter="\t", ndmin=2)
@@ -799,7 +824,6 @@ positions = func(
     connections,
     box,
     N=chainLength + 1,
-    damping_factor=DAMPING_FACTOR,
 )
 
 bond_lengths_squared = np.zeros(len(chain_ids), dtype=np.float64)
@@ -831,13 +855,18 @@ np.savetxt(
 )
 
 g_bar, dev, fmax, nb = young_modulus_affine(
-    positions, connections, box, N=chainLength + 1, axis=2
+    positions,
+    connections,
+    box,
+    N=chainLength + 1,
+    number_of_chains=number_of_linear_chains,
+    axis=2,
 )
 # For N=8, f=3: b=2.636 (doi:10.1103/physreve.76.011803),
 # Rf=9.437 (doi:10.1021/acs.macromol.2c00660).
 correction = 2.636**2 / 9.437
 g_corrected = g_bar * correction
-f = connections.shape[1] - 1
+f = functionality
 g_ideal = (f - 2) / f
 print(f"Pre-box-relaxation corrected g = {g_corrected:.6e}")
 print(

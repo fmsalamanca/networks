@@ -558,25 +558,27 @@ def connection_table_for_output(connections):
     return ordered + 1
 
 
-def young_modulus_affine(positions, connections, box, N, b=2.636, axis=2):
-    """Return a strand-averaged normalized extension and affine diagnostics.
+def young_modulus_affine(
+    positions, connections, box, N, number_of_chains, b=2.636, axis=2
+):
+    """Return a chain-normalized extension and affine diagnostics.
 
     For each eligible strand, ``r`` is the minimum-image end-to-end vector.
     The first result is
 
-        g_bar = mean(|r|^2 / (N * b^2))
+        g_bar = sum(|r|^2 / (N * b^2)) / number_of_chains
 
     where ``N * b^2`` is the ideal-chain mean-square size. Reciprocal
     connection entries represent one strand, parallel strands retain their
-    multiplicity, and self-links are excluded. Thus ``g_bar`` is a
-    dimensionless per-strand average, not the bulk modulus itself.
+    multiplicity, self-links are excluded, and chains without a qualifying
+    crosslink pair remain in the denominator.
 
     Under the model ``G = g * nu * kBT``, form ``G`` by applying the chosen
     numerical correction to ``g_bar`` and multiplying by ``nu`` (the number
-    density of the same strand population) and ``kBT``. ``dev`` is the
-    strand-averaged deviatoric contribution along ``axis``; ``fmax`` is the
-    maximum residual force magnitude. The return value also includes the
-    number of eligible strand instances.
+    density of the total chain population) and ``kBT``. ``dev`` is the
+    similarly chain-normalized deviatoric contribution along ``axis``;
+    ``fmax`` is the maximum residual force magnitude. The return value also
+    includes the number of eligible strand instances.
     """
     k = 1.0 / (N * b**2)  # inverse ideal-chain mean-square size
     if axis not in (0, 1, 2):
@@ -643,7 +645,7 @@ def young_modulus_affine(positions, connections, box, N, b=2.636, axis=2):
     )
     sum_r2, sum_s, fmax = totals.copy_to_host()
 
-    g_bar = k * sum_r2 / pair_count
+    g_bar = k * sum_r2 / number_of_chains
     print(
         pair_count,
         "strands, k =",
@@ -654,7 +656,7 @@ def young_modulus_affine(positions, connections, box, N, b=2.636, axis=2):
         g_bar,
     )
 
-    dev = 0.5 * k * sum_s / pair_count  # tensión desviadora (debe ser ~0)
+    dev = 0.5 * k * sum_s / number_of_chains  # tensión desviadora (debe ser ~0)
     return g_bar, dev, fmax, pair_count
 
 ###################################################
@@ -673,6 +675,7 @@ box_z                   = params["box_z"]
 number_of_linear_chains = params["number_of_linear_chains"]
 number_of_crosslinkers  = params["number_of_crosslinkers"]
 chainLength             = params["chainLength"]
+functionality           = params["functionality"]
 #mcs                     = params["mcs"]
 
 positions = np.loadtxt(POSITIONS_FILE, delimiter="\t", ndmin=2)
@@ -848,13 +851,18 @@ np.savetxt(
 )
 
 g_bar, dev, fmax, nb = young_modulus_affine(
-    positions, connections, box, N=chainLength + 1, axis=2
+    positions,
+    connections,
+    box,
+    N=chainLength + 1,
+    number_of_chains=number_of_linear_chains,
+    axis=2,
 )
 # For N=8, f=3: b=2.636 (doi:10.1103/physreve.76.011803),
 # Rf=9.437 (doi:10.1021/acs.macromol.2c00660).
 correction = 2.636**2 / 9.437
 g_corrected = g_bar * correction
-f = connections.shape[1] - 1
+f = functionality
 g_ideal = (f - 2) / f
 print(f"Pre-box-relaxation corrected g = {g_corrected:.6e}")
 print(
