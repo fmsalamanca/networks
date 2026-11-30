@@ -1,12 +1,17 @@
 from time import time
 import math
 import numpy as np
-import numba
 from numba import cuda, float64
 import os
+import sys
 import shutil
 import random
 from matplotlib import pyplot as plt
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+import network_relaxation_gpu as relaxation
 
 OUTPUT_DIR = "output-gpu"
 BROKEN_CONNECTIONS_LOG = os.path.join(OUTPUT_DIR, "broken_connections.txt")
@@ -21,80 +26,6 @@ BFM_DISTANCE_TABLE_FILE = os.path.join(
 BFM_CHAIN_EDGE_FILE = os.path.join(
     BFM_EXTRACTED_TABLES_DIR, "crosslink_chain_edges.txt"
 )
-@cuda.jit
-def _relax_step_kernel(
-    positions, connections, row_order, box, N, b, new_positions, row_energies
-):
-    row_slot = cuda.grid(1)
-    if row_slot >= row_order.shape[0]:
-        return
-
-    # Map the randomized execution slot back to its original connection row.
-    row = row_order[row_slot]
-    row_energies[row] = 0.0
-    i = connections[row, 0]
-    pos0 = positions[i, 0]
-    pos1 = positions[i, 1]
-    pos2 = positions[i, 2]
-    sum_delta0 = pos0 * 0.0
-    sum_delta1 = pos1 * 0.0
-    sum_delta2 = pos2 * 0.0
-    sum_distance_squared = 0.0
-    count = 0
-
-    for k in range(1, connections.shape[1]):
-        conn_val = connections[row, k]
-        if conn_val >= 0 and conn_val < positions.shape[0]:
-            delta0 = positions[conn_val, 0] - pos0
-            delta1 = positions[conn_val, 1] - pos1
-            delta2 = positions[conn_val, 2] - pos2
-            delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
-            delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
-            delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
-            sum_delta0 += delta0
-            sum_delta1 += delta1
-            sum_delta2 += delta2
-            sum_distance_squared += delta0**2 + delta1**2 + delta2**2
-            if i != conn_val:
-                count += 1
-
-    if count > 0:
-        new_pos0 = pos0 + sum_delta0 / count
-        new_pos1 = pos1 + sum_delta1 / count
-        new_pos2 = pos2 + sum_delta2 / count
-        new_pos0 -= box[0] * math.floor(new_pos0 / box[0])
-        new_pos1 -= box[1] * math.floor(new_pos1 / box[1])
-        new_pos2 -= box[2] * math.floor(new_pos2 / box[2])
-        new_positions[i, 0] = new_pos0
-        new_positions[i, 1] = new_pos1
-        new_positions[i, 2] = new_pos2
-        row_energies[row] = 1.5 * sum_distance_squared / (N * b**2)
-
-
-@cuda.jit
-def _reduce_energy_kernel(row_energies, total_energy, count):
-    thread = cuda.threadIdx.x
-    partial = 0.0
-    index = thread
-    while index < count:
-        partial += row_energies[index]
-        index += cuda.blockDim.x
-
-    shared = cuda.shared.array(shape=256, dtype=float64)
-    shared[thread] = partial
-    cuda.syncthreads()
-
-    stride = cuda.blockDim.x // 2
-    while stride > 0:
-        if thread < stride:
-            shared[thread] += shared[thread + stride]
-        cuda.syncthreads()
-        stride //= 2
-
-    if thread == 0:
-        total_energy[0] = shared[0]
-
-
 @cuda.jit
 def _breakage_candidates_kernel(positions, connections, box, N, b, U_crit, candidates, slot_count):
     flat_index = cuda.grid(1)
@@ -300,71 +231,6 @@ def _compute_total_delta_gpu(positions, connections, box):
     )
     return total_delta.copy_to_host()
 
-
-def func(
-    positions,
-    connections,
-    box,
-    max_steps=10000,
-    b=2.636,
-    N=None,
-    tolerance=1e-4,
-    energy_output=None,
-):
-    if connections.shape[0] == 0:
-        return positions.copy()
-    if N is None:
-        raise ValueError("N must be specified for GPU relaxation.")
-
-    positions = np.ascontiguousarray(positions)
-    connections = np.ascontiguousarray(connections)
-    box = np.ascontiguousarray(box)
-    threads_per_block = 256
-    blocks = (connections.shape[0] + threads_per_block - 1) // threads_per_block
-    device_positions = cuda.to_device(positions)
-    device_connections = cuda.to_device(connections)
-    device_box = cuda.to_device(box)
-    next_positions = cuda.device_array_like(device_positions)
-    device_row_order = cuda.device_array(connections.shape[0], dtype=np.int32)
-    row_energies = cuda.device_array(connections.shape[0], dtype=np.float64)
-    total_energy = cuda.device_array(1, dtype=np.float64)
-
-    step = 0
-    prev_energy = np.inf
-    while step < max_steps:
-        next_positions.copy_to_device(device_positions)
-        # Visit every cross-link row once per Monte Carlo step in random order.
-        row_order = np.random.permutation(connections.shape[0]).astype(np.int32)
-        device_row_order.copy_to_device(row_order)
-        _relax_step_kernel[blocks, threads_per_block](
-            device_positions,
-            device_connections,
-            device_row_order,
-            device_box,
-            N,
-            b,
-            next_positions,
-            row_energies,
-        )
-        _reduce_energy_kernel[1, threads_per_block](
-            row_energies, total_energy, connections.shape[0]
-        )
-        current_energy = total_energy.copy_to_host()[0]
-        if energy_output is not None:
-            energy_output[step] = current_energy
-
-        energy_diff = np.abs(prev_energy-current_energy)
-        device_positions, next_positions = next_positions, device_positions
-        if energy_diff < tolerance:
-            break
-        prev_energy = current_energy
-        step += 1
-
-    print(
-        f"Equilibration finished in {step} steps with "
-        f"energy difference={energy_diff:.30f} and final energy={current_energy:.0f}"
-    )
-    return device_positions.copy_to_host()
 
 def breakage_potential(positions, connections, box, U_crit,b=2.636,N=None,log_file=None):
     if N is None:
@@ -729,7 +595,7 @@ if not np.array_equal(
 
 L_prev = box_x
 first_call_energy = np.full(10000, np.nan, dtype=np.float64)
-positions = func(
+positions = relaxation.func_analytical(
     positions,
     connections,
     box,

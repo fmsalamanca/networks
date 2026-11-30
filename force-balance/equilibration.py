@@ -2,9 +2,15 @@ from time import time
 import numpy as np
 import numba
 import os
+import sys
 import shutil
 import random
 from matplotlib import pyplot as plt
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+from network_relaxation_cpu import func_analytical as func
 
 OUTPUT_DIR = "output"
 BFM_DATA_DIR = os.path.abspath(
@@ -20,68 +26,6 @@ BFM_DISTANCE_TABLE_FILE = os.path.join(
 BFM_CHAIN_EDGE_FILE = os.path.join(
     BFM_EXTRACTED_TABLES_DIR, "crosslink_chain_edges.txt"
 )
-
-@numba.njit
-def func(positions, connections, box, max_steps=10000, b=2.636, N=None, tolerance=1e-4, energy_output=None):
-    step = 0
-    prev_energy = np.inf
-    while step < max_steps:
-        current_energy = 0
-        row_order = np.arange(connections.shape[0])
-        np.random.shuffle(row_order)
-        
-        new_positions = positions.copy()
-        for row in row_order:
-            # The shuffled row is only a schedule slot; its source ID indexes positions.
-            i = connections[row, 0]
-            pos = positions[i] # NO NEED TO APPLY PBC HERE, AS IT WILL BE DONE IN THE DELTA CALCULATION
-            sum_delta = np.zeros(3, dtype=positions.dtype)
-            sum_distance_squared = 0.0
-            count = 0
-            
-            for k in range(1,connections.shape[1]):
-
-                conn_val = connections[row,k]
-                if conn_val >= 0 and conn_val < len(positions):
-                    conn_pos = positions[conn_val]
-                    delta = conn_pos - pos
-                    delta = (delta + 0.5 * box) % box - 0.5 * box
-                    sum_delta[0] += delta[0]
-                    sum_delta[1] += delta[1]
-                    sum_delta[2] += delta[2]
-                    sum_distance_squared += delta[0]**2 + delta[1]**2 + delta[2]**2
-                    if i != conn_val:
-                        count += 1
-            if count == 0:
-                continue
-
-            COM0 = sum_delta[0] / count
-            COM1 = sum_delta[1] / count
-            COM2 = sum_delta[2] / count
-
-            new_pos0 = (pos[0] + COM0) % box[0]
-            new_pos1 = (pos[1] + COM1) % box[1]
-            new_pos2 = (pos[2] + COM2) % box[2]
-
-            energy = (3/2)*sum_distance_squared/(N*b**2) # in units of kT, using ideal chain model with Kuhn length b and n segments per chain
-            #energy = sum_distance_squared
-            new_positions[i, 0] = new_pos0
-            new_positions[i, 1] = new_pos1
-            new_positions[i, 2] = new_pos2
-            current_energy += energy
-
-        energy_diff = np.abs(prev_energy-current_energy)
-        if energy_output is not None:
-            energy_output[step] = current_energy
-        if energy_diff < tolerance:
-            positions = new_positions
-            break
-        if True:
-            positions = new_positions
-            prev_energy = current_energy
-            step += 1
-    print("Equilibration finished in",step,"steps with energy difference=",energy_diff,"and final energy=",current_energy)
-    return positions
 
 def breakage_potential(positions, connections, box, U_crit,b=2.636,N=None,log_file=None):
     broken = False
@@ -414,6 +358,8 @@ positions = func(
     positions,
     connections,
     box,
+    max_steps=10000,
+    b=2.636,
     N=chainLength + 1,
     tolerance=1e-8,
     energy_output=first_call_energy,

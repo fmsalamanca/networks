@@ -1,12 +1,17 @@
 from time import time
 import math
 import numpy as np
-import numba
 from numba import cuda, float64
 import os
+import sys
 import shutil
 import random
 from matplotlib import pyplot as plt
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+import network_relaxation_gpu as relaxation
 
 OUTPUT_DIR = "output-gpu"
 BROKEN_CONNECTIONS_LOG = os.path.join(OUTPUT_DIR, "broken_connections.txt")
@@ -22,85 +27,6 @@ BFM_DISTANCE_TABLE_FILE = os.path.join(
 BFM_CHAIN_EDGE_FILE = os.path.join(
     BFM_EXTRACTED_TABLES_DIR, "crosslink_chain_edges.txt"
 )
-energy_history = []
-energy_steps = []
-energy_recorded = False
-
-
-@cuda.jit
-def _relax_step_kernel(
-    positions, connections, row_order, box, N, b, new_positions, row_energies
-):
-    row_slot = cuda.grid(1)
-    if row_slot >= row_order.shape[0]:
-        return
-
-    # Map the randomized execution slot back to its original connection row.
-    row = row_order[row_slot]
-    row_energies[row] = 0.0
-    i = connections[row, 0]
-    pos0 = positions[i, 0]
-    pos1 = positions[i, 1]
-    pos2 = positions[i, 2]
-    sum_delta0 = pos0 * 0.0
-    sum_delta1 = pos1 * 0.0
-    sum_delta2 = pos2 * 0.0
-    sum_distance_squared = 0.0
-    count = 0
-
-    for k in range(1, connections.shape[1]):
-        conn_val = connections[row, k]
-        if conn_val >= 0 and conn_val < positions.shape[0]:
-            delta0 = positions[conn_val, 0] - pos0
-            delta1 = positions[conn_val, 1] - pos1
-            delta2 = positions[conn_val, 2] - pos2
-            delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
-            delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
-            delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
-            sum_delta0 += delta0
-            sum_delta1 += delta1
-            sum_delta2 += delta2
-            sum_distance_squared += delta0**2 + delta1**2 + delta2**2
-            if i != conn_val:
-                count += 1
-
-    if count > 0:
-        new_pos0 = pos0 + sum_delta0 / count
-        new_pos1 = pos1 + sum_delta1 / count
-        new_pos2 = pos2 + sum_delta2 / count
-        new_pos0 -= box[0] * math.floor(new_pos0 / box[0])
-        new_pos1 -= box[1] * math.floor(new_pos1 / box[1])
-        new_pos2 -= box[2] * math.floor(new_pos2 / box[2])
-        new_positions[i, 0] = new_pos0
-        new_positions[i, 1] = new_pos1
-        new_positions[i, 2] = new_pos2
-        row_energies[row] = 1.5 * sum_distance_squared / (N * b**2)
-
-
-@cuda.jit
-def _reduce_energy_kernel(row_energies, total_energy, count):
-    thread = cuda.threadIdx.x
-    partial = 0.0
-    index = thread
-    while index < count:
-        partial += row_energies[index]
-        index += cuda.blockDim.x
-
-    shared = cuda.shared.array(shape=256, dtype=float64)
-    shared[thread] = partial
-    cuda.syncthreads()
-
-    stride = cuda.blockDim.x // 2
-    while stride > 0:
-        if thread < stride:
-            shared[thread] += shared[thread + stride]
-        cuda.syncthreads()
-        stride //= 2
-
-    if thread == 0:
-        total_energy[0] = shared[0]
-
-
 @cuda.jit
 def _breakage_candidates_kernel(positions, connections, box, N, b, U_crit, candidates, slot_count):
     flat_index = cuda.grid(1)
@@ -307,67 +233,7 @@ def _compute_total_delta_gpu(positions, connections, box):
     return total_delta.copy_to_host()
 
 
-def func(positions, connections, box, max_steps=10000, b=np.sqrt(10), N=None, tolerance=1e-8):
-    global energy_recorded
-    record_energy = not energy_recorded
-    energy_recorded = True
-    if connections.shape[0] == 0:
-        return positions.copy()
-    if N is None:
-        raise ValueError("N must be specified for GPU relaxation.")
-
-    positions = np.ascontiguousarray(positions)
-    connections = np.ascontiguousarray(connections)
-    box = np.ascontiguousarray(box)
-    threads_per_block = 256
-    blocks = (connections.shape[0] + threads_per_block - 1) // threads_per_block
-    device_positions = cuda.to_device(positions)
-    device_connections = cuda.to_device(connections)
-    device_box = cuda.to_device(box)
-    next_positions = cuda.device_array_like(device_positions)
-    device_row_order = cuda.device_array(connections.shape[0], dtype=np.int32)
-    row_energies = cuda.device_array(connections.shape[0], dtype=np.float64)
-    total_energy = cuda.device_array(1, dtype=np.float64)
-
-    step = 0
-    prev_energy = np.inf
-    while step < max_steps:
-        next_positions.copy_to_device(device_positions)
-        # Visit every cross-link row once per Monte Carlo step in random order.
-        row_order = np.random.permutation(connections.shape[0]).astype(np.int32)
-        device_row_order.copy_to_device(row_order)
-        _relax_step_kernel[blocks, threads_per_block](
-            device_positions,
-            device_connections,
-            device_row_order,
-            device_box,
-            N,
-            b,
-            next_positions,
-            row_energies,
-        )
-        _reduce_energy_kernel[1, threads_per_block](
-            row_energies, total_energy, connections.shape[0]
-        )
-        current_energy = total_energy.copy_to_host()[0]
-        if record_energy:
-            energy_steps.append(step + 1)
-            energy_history.append(current_energy)
-
-        energy_diff = np.abs(prev_energy-current_energy)
-        device_positions, next_positions = next_positions, device_positions
-        if energy_diff < tolerance:
-            break
-        prev_energy = current_energy
-        step += 1
-
-    print(
-        f"Equilibration finished in {step} steps with "
-        f"energy difference={energy_diff:.30f} and final energy={current_energy:.0f}"
-    )
-    return device_positions.copy_to_host()
-
-def breakage_potential(positions, connections, box, U_crit,b=np.sqrt(10),N=None,log_file=None):
+def breakage_potential(positions, connections, box, U_crit,b=2.636,N=None,log_file=None):
     if N is None:
         raise ValueError("N must be specified for GPU bond-breakage checks.")
 
@@ -432,7 +298,7 @@ def breakage_potential(positions, connections, box, U_crit,b=np.sqrt(10),N=None,
 
     return connections, broken
 
-def compute_total_stress(positions, connections, box,N=None,b=np.sqrt(10)):
+def compute_total_stress(positions, connections, box,N=None,b=2.636):
     if N is None:
         raise ValueError("N must be specified for GPU stress calculation.")
     total_delta = _compute_total_delta_gpu(positions, connections, box)
@@ -441,7 +307,7 @@ def compute_total_stress(positions, connections, box,N=None,b=np.sqrt(10)):
 
     return stress
 
-def compute_total_force(positions, connections, box,N=None,b=np.sqrt(10)):
+def compute_total_force(positions, connections, box,N=None,b=2.636):
     if N is None:
         raise ValueError("N must be specified for GPU force calculation.")
     total_delta = _compute_total_delta_gpu(positions, connections, box)
@@ -472,7 +338,7 @@ def connection_table_for_output(connections):
     return ordered + 1
 
 
-def young_modulus_affine(positions, connections, box, N, b=np.sqrt(10), axis=2):
+def young_modulus_affine(positions, connections, box, N, b=2.636, axis=2):
     """
     Módulo de Young (tracción uniaxial incompresible, F = diag(lam, lam^-1/2, lam^-1/2)
     a lo largo de `axis`) a partir de las distancias entre partículas del estado equilibrado.
@@ -701,9 +567,9 @@ with np.load(state_path, allow_pickle=False) as state:
     positions = state["positions"].copy()
     connections = state["connections"].copy()
     box = state["box"].copy()
-    energy_history = state["energy_history"].copy()
-    energy_steps = state["energy_steps"].copy()
-energy_recorded = True
+    relaxation.energy_history[:] = state["energy_history"].tolist()
+    relaxation.energy_steps[:] = state["energy_steps"].tolist()
+relaxation.energy_recorded = True
 if positions.ndim != 2 or positions.shape[1] != 3 or box.shape != (3,):
     raise ValueError(f"{state_path} contains invalid positions or box data.")
 if connections.ndim != 2 or connections.shape[0] != len(positions):
@@ -760,7 +626,9 @@ def relax_box_uniaxial(positions, connections, box, N=None):
     L_prev = (box[0]+box[1])/2  # using x (same as y) as the free dimension
     box[0] = box[1] = L_prev        # enforce symmetry immediately
     # Initial relaxation at current box
-    positions = func(positions, connections, box=box,N=N)
+    positions = relaxation.func(
+        positions, connections, box=box, max_steps=10000, b=2.636, N=N
+    )
     stress_prev = compute_total_stress(positions, connections, box=box,N=N)
     f_prev = (stress_prev[0]+stress_prev[1])/2 - stress_prev[2]  # target: sigma_x == sigma_y == sigma_z
     
@@ -774,7 +642,9 @@ def relax_box_uniaxial(positions, connections, box, N=None):
     positions[:, 1] *= L_curr / L_prev
     box[0] = box[1] = L_curr
 
-    positions = func(positions, connections, box=box,N=N)
+    positions = relaxation.func(
+        positions, connections, box=box, max_steps=10000, b=2.636, N=N
+    )
     stress_curr = compute_total_stress(positions, connections=connections, box=box,N=N)
     f_curr = (stress_curr[0]+stress_curr[1])/2 - stress_curr[2]  # target: sigma_x == sigma_y == sigma_z
 
@@ -803,7 +673,9 @@ def relax_box_uniaxial(positions, connections, box, N=None):
         positions[:, 1] *= scale
         box[0] = box[1] = L_next
 
-        positions = func(positions, connections, box=box,N=N)
+        positions = relaxation.func(
+            positions, connections, box=box, max_steps=10000, b=2.636, N=N
+        )
         stress_next = compute_total_stress(positions, connections=connections, box=box,N=N)
         f_next = (stress_next[0]+stress_next[1])/2 - stress_next[2]  # target: sigma_x == sigma_y == sigma_z
 
@@ -815,9 +687,9 @@ def relax_box_uniaxial(positions, connections, box, N=None):
     raise RuntimeError('Secant method did not converge')
 
 positions,stress,box = relax_box_uniaxial(positions,connections,box,N=chainLength+1)
-if energy_history.size > 0:
+if relaxation.energy_history:
     plt.figure()
-    plt.plot(np.log(energy_steps), energy_history)
+    plt.plot(np.log(relaxation.energy_steps), relaxation.energy_history)
     plt.xlabel("log(MCS)")
     plt.ylabel("Total energy (kT)")
     plt.savefig(os.path.join(OUTPUT_DIR, "energy_vs_logmcs.png"))
@@ -868,7 +740,7 @@ scale_3_step = min(
 box_curr = box
 
 N = chainLength+1
-b = np.sqrt(10)
+b = 2.636
 U_crit = (N*b)**2/(N*b**2) # in units of kT, using ideal chain model with Kuhn length b and n segments per chain
 
 if False:
@@ -891,7 +763,14 @@ if True:
         stress = 0
         
         if step>1:
-            positions = func(positions, connections,box=box_curr,N=chainLength+1)  
+            positions = relaxation.func(
+                positions,
+                connections,
+                box=box_curr,
+                max_steps=10000,
+                b=2.636,
+                N=chainLength + 1,
+            )
         # ---- 1) linear strain application ----
         # Calculate cumulative strain at this step for LINEAR growth
         current_scale_step = step - 1
@@ -924,7 +803,14 @@ if True:
         # ---- 4) relax system with new bonds ----
         stop_deformation = False
         while broken:
-            positions = func(positions, connections,box=box_curr,N=chainLength+1)
+            positions = relaxation.func(
+                positions,
+                connections,
+                box=box_curr,
+                max_steps=10000,
+                b=2.636,
+                N=chainLength + 1,
+            )
             connections,broken = breakage_potential(positions=positions, connections=connections, box=box_curr, U_crit=U_crit,N=chainLength+1,
                                                             log_file=BROKEN_CONNECTIONS_LOG)
             stress = compute_total_stress(positions, connections, box_curr,N=chainLength+1)
@@ -1033,7 +919,14 @@ if True:
         print(f"  [Checkpoint saved → {checkpoint_dir}]", flush=True)
         if previous_stress > stress:
             print("Stress has dropped to zero, stopping deformation.", flush=True)
-            positions = func(positions, connections,box=box_curr,N=chainLength+1)  # final relaxation
+            positions = relaxation.func(
+                positions,
+                connections,
+                box=box_curr,
+                max_steps=10000,
+                b=2.636,
+                N=chainLength + 1,
+            )  # final relaxation
             checkpoint_dir = os.path.join(OUTPUT_DIR, "step_final")
             os.makedirs(checkpoint_dir, exist_ok=True)
 

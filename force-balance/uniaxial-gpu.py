@@ -288,7 +288,7 @@ def _compute_total_delta_gpu(positions, connections, box):
     return total_delta.copy_to_host()
 
 
-def func(positions, connections, box, max_steps=10000, b=np.sqrt(10), N=None, tolerance=1e-4):
+def func(positions, connections, box, max_steps=10000, b=2.636, N=None, tolerance=1e-4):
     if connections.shape[0] == 0:
         return positions.copy()
     if N is None:
@@ -328,7 +328,7 @@ def func(positions, connections, box, max_steps=10000, b=np.sqrt(10), N=None, to
     print("Equilibration finished in",step,"steps with energy difference=",energy_diff,"and final energy=",current_energy)
     return device_positions.copy_to_host()
 
-def breakage_potential(positions, connections, box, U_crit,b=np.sqrt(10),N=None,log_file=None):
+def breakage_potential(positions, connections, box, U_crit,b=2.636,N=None,log_file=None):
     if N is None:
         raise ValueError("N must be specified for GPU bond-breakage checks.")
 
@@ -393,7 +393,7 @@ def breakage_potential(positions, connections, box, U_crit,b=np.sqrt(10),N=None,
 
     return connections, broken
 
-def compute_total_stress(positions, connections, box,N=None,b=np.sqrt(10)):
+def compute_total_stress(positions, connections, box,N=None,b=2.636):
     if N is None:
         raise ValueError("N must be specified for GPU stress calculation.")
     total_delta = _compute_total_delta_gpu(positions, connections, box)
@@ -402,7 +402,7 @@ def compute_total_stress(positions, connections, box,N=None,b=np.sqrt(10)):
 
     return stress
 
-def compute_total_force(positions, connections, box,N=None,b=np.sqrt(10)):
+def compute_total_force(positions, connections, box,N=None,b=2.636):
     if N is None:
         raise ValueError("N must be specified for GPU force calculation.")
     total_delta = _compute_total_delta_gpu(positions, connections, box)
@@ -427,7 +427,7 @@ def bond_entries(connections, n_positions):
 def count_bonds(connections, n_positions):
     return len(bond_entries(connections, n_positions))
 
-def young_modulus_affine(positions, connections, box, N, b=np.sqrt(10), axis=2):
+def young_modulus_affine(positions, connections, box, N, b=2.636, axis=2):
     """
     Módulo de Young (tracción uniaxial incompresible, F = diag(lam, lam^-1/2, lam^-1/2)
     a lo largo de `axis`) a partir de las distancias entre partículas del estado equilibrado.
@@ -647,7 +647,7 @@ scale_3_step = min(
 box_curr = box
 
 N = chainLength+1
-b = np.sqrt(10)
+b = 2.636
 U_crit = (N*b)**2/(N*b**2) # in units of kT, using ideal chain model with Kuhn length b and n segments per chain
 
 if False:

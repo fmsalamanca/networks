@@ -1,14 +1,18 @@
 from time import time
-import math
 import numpy as np
 import numba
 import os
+import sys
 import shutil
 import random
 from matplotlib import pyplot as plt
 
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+from network_relaxation_cpu import func
+
 OUTPUT_DIR = "output"
-DAMPING_FACTOR = 1.0
 BFM_DATA_DIR = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "force-balance")
 )
@@ -22,149 +26,6 @@ BFM_DISTANCE_TABLE_FILE = os.path.join(
 BFM_CHAIN_EDGE_FILE = os.path.join(
     BFM_EXTRACTED_TABLES_DIR, "crosslink_chain_edges.txt"
 )
-energy_history = []
-energy_steps = []
-energy_recorded = False
-
-def BB(normalized_extension):
-    """Return bounded damping from the Bergstrom-Boyce inverse-Langevin approximation."""
-    if normalized_extension <= 0.0:
-        return 1.0
-    if normalized_extension >= 1.0:
-        return 0.0
-
-    if normalized_extension < 0.84136:
-        inverse_langevin = (
-            1.31446 * math.tan(1.58986 * normalized_extension)
-            + 0.91209 * normalized_extension
-        )
-    else:
-        inverse_langevin = 1.0 / (1.0 - normalized_extension)
-
-    return min(1.0, 1.0 / inverse_langevin)
-
-def _compute_total_energy(positions, connections, box, N, b):
-    """Sum each reciprocal chain connection once."""
-    total_energy = 0.0
-    for connection in connections:
-        source = connection[0]
-        if source < 0 or source >= len(positions):
-            continue
-
-        sum_distance_squared = 0.0
-        for neighbor in connection[1:]:
-            if neighbor <= source or neighbor >= len(positions):
-                continue
-            displacement = positions[neighbor] - positions[source]
-            displacement -= box * np.floor(displacement / box + 0.5)
-            sum_distance_squared += np.dot(displacement, displacement)
-        total_energy += 1.5 * sum_distance_squared / (N * b**2)
-
-    return total_energy
-
-
-def func(
-    positions,
-    connections,
-    box,
-    max_steps=100000,
-    b=2.636,
-    N=None,
-    tolerance=1e-8,
-    damping_factor=DAMPING_FACTOR,
-):
-    """Minimize network energy with damped, energy-checked crosslink sweeps.
-
-    Each sweep visits every crosslink once. Each connected chain contributes
-    its own finite-extensibility damping to the crosslink's mean displacement.
-    All proposed moves use the positions at the start of the sweep. The whole
-    sweep is accepted only if its total energy does not increase; otherwise,
-    it is retried with a smaller step scale.
-    """
-    global energy_recorded
-    record_energy = not energy_recorded
-    energy_recorded = True
-    if connections.shape[0] == 0:
-        return positions.copy()
-    if N is None:
-        raise ValueError("N must be specified for CPU relaxation.")
-    if N <= 0 or b <= 0:
-        raise ValueError("N and b must be positive for CPU relaxation.")
-    if not 0.0 <= damping_factor <= 1.0:
-        raise ValueError("damping_factor must be in the interval [0, 1].")
-
-    positions = np.ascontiguousarray(positions)
-    connections = np.ascontiguousarray(connections)
-    box = np.ascontiguousarray(box)
-    step = 0
-    current_energy = _compute_total_energy(positions, connections, box, N, b)
-    energy_diff = np.inf
-    while step < max_steps:
-        step_scale = 1.0
-        backtracks = 0
-        row_order = np.random.permutation(connections.shape[0])
-        while True:
-            new_positions = positions.copy()
-            for row in row_order:
-                source = connections[row, 0]
-                neighbor_ids = connections[row, 1:]
-                valid_neighbors = (neighbor_ids >= 0) & (
-                    neighbor_ids < len(positions)
-                )
-                neighbors = neighbor_ids[valid_neighbors]
-                sum_damped_displacement = np.zeros(3, dtype=positions.dtype)
-                moving_neighbor_count = 0
-                for neighbor in neighbors:
-                    if neighbor == source:
-                        continue
-                    displacement = positions[neighbor] - positions[source]
-                    displacement -= box * np.floor(displacement / box + 0.5)
-                    normalized_extension = np.linalg.norm(displacement) / (
-                        b * N
-                    )
-                    effective_damping = (
-                        damping_factor * BB(normalized_extension) * step_scale
-                    )
-                    sum_damped_displacement += effective_damping * displacement
-                    moving_neighbor_count += 1
-
-                if moving_neighbor_count == 0:
-                    continue
-                candidate_position = (
-                    positions[source]
-                    + sum_damped_displacement / moving_neighbor_count
-                )
-                candidate_position -= box * np.floor(candidate_position / box)
-                new_positions[source] = candidate_position
-
-            candidate_energy = _compute_total_energy(
-                new_positions, connections, box, N, b
-            )
-            energy_diff = abs(current_energy - candidate_energy)
-            if np.isfinite(candidate_energy) and candidate_energy <= current_energy:
-                break
-            if backtracks == 32:
-                break
-            step_scale *= 0.5
-            backtracks += 1
-
-        if not np.isfinite(candidate_energy) or candidate_energy > current_energy:
-            break
-
-        positions = new_positions
-        current_energy = candidate_energy
-        step += 1
-        if record_energy:
-            energy_steps.append(step)
-            energy_history.append(current_energy)
-        if energy_diff < tolerance:
-            break
-
-    print(
-        f"Equilibration finished in {step} steps with "
-        f"energy difference={energy_diff:.30f} and final energy={current_energy:.0f}"
-    )
-    return positions
 
 def breakage_potential(positions, connections, box, U_crit,b=2.636,N=None,log_file=None):
     broken = False
@@ -524,6 +385,7 @@ if not np.array_equal(
     )
 
 L_prev = box_x
+first_call_energy = np.full(100000, np.nan, dtype=np.float64)
 positions = func(
     positions,
     connections,
@@ -531,8 +393,10 @@ positions = func(
     max_steps=100000,
     N=chainLength + 1,
     tolerance=1e-8,
-    damping_factor=DAMPING_FACTOR,
+    energy_output=first_call_energy,
 )
+energy_history = first_call_energy[~np.isnan(first_call_energy)]
+energy_steps = np.flatnonzero(~np.isnan(first_call_energy)) + 1
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 bond_lengths_squared = np.zeros(len(chain_ids), dtype=np.float64)

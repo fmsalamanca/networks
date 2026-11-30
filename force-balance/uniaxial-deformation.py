@@ -23,7 +23,7 @@ BFM_CHAIN_EDGE_FILE = os.path.join(
 )
 
 @numba.njit
-def func(positions, connections, box, max_steps=10000, b=np.sqrt(10), N=None, tolerance=1e-4, energy_output=None):
+def func(positions, connections, box, max_steps=10000, b=2.636, N=None, tolerance=1e-4, energy_output=None):
     step = 0
     prev_energy = np.inf
     while step < max_steps:
@@ -84,7 +84,7 @@ def func(positions, connections, box, max_steps=10000, b=np.sqrt(10), N=None, to
     print("Equilibration finished in",step,"steps with energy difference=",energy_diff,"and final energy=",current_energy)
     return positions
 
-def breakage_potential(positions, connections, box, U_crit,b=np.sqrt(10),N=None,log_file=None):
+def breakage_potential(positions, connections, box, U_crit,b=2.636,N=None,log_file=None):
     broken = False
     rows = np.arange(connections.shape[0])
     np.random.shuffle(rows)
@@ -116,7 +116,7 @@ def breakage_potential(positions, connections, box, U_crit,b=np.sqrt(10),N=None,
                             f.write(f"{bond_pair[0]} {bond_pair[1]}\n")
     return connections, broken
 
-def compute_total_stress(positions, connections, box,N=None,b=np.sqrt(10)):
+def compute_total_stress(positions, connections, box,N=None,b=2.636):
     total_delta = np.zeros(3, dtype=positions.dtype)
     for row in range(connections.shape[0]):
         i = connections[row, 0]
@@ -138,7 +138,7 @@ def compute_total_stress(positions, connections, box,N=None,b=np.sqrt(10)):
 
     return stress
 
-def compute_total_force(positions, connections, box,N=None,b=np.sqrt(10)):
+def compute_total_force(positions, connections, box,N=None,b=2.636):
     rows = np.arange(connections.shape[0])
     np.random.shuffle(rows)
     total_delta = np.zeros(3, dtype=positions.dtype)
@@ -185,7 +185,7 @@ def connection_table_for_output(connections):
     return ordered + 1
 
 
-def young_modulus_affine(positions, connections, box, N, b=np.sqrt(10), axis=2):
+def young_modulus_affine(positions, connections, box, N, b=2.636, axis=2):
     """
     Módulo de Young (tracción uniaxial incompresible, F = diag(lam, lam^-1/2, lam^-1/2)
     a lo largo de `axis`) a partir de las distancias entre partículas del estado equilibrado.
@@ -577,7 +577,7 @@ scale_3_step = min(
 box_curr = box
 
 N = chainLength+1
-b = np.sqrt(10)
+b = 2.636
 U_crit = (N*b)**2/(N*b**2) # in units of kT, using ideal chain model with Kuhn length b and n segments per chain
 
 if False:
