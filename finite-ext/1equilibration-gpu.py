@@ -4,8 +4,6 @@ import numpy as np
 from numba import cuda, float64
 import os
 import sys
-import shutil
-import random
 from matplotlib import pyplot as plt
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -599,12 +597,20 @@ if not np.array_equal(
     )
 
 L_prev = box_x
+b = relaxation.COMMON_RELAXATION_B
+relaxation_parameters = relaxation.common_relaxation_kwargs(chainLength + 1)
+first_call_energy = np.full(
+    relaxation_parameters["max_steps"], np.nan, dtype=np.float64
+)
 positions = relaxation.func(
     positions,
     connections,
     box,
-    N=chainLength + 1,
+    energy_output=first_call_energy,
+    **relaxation_parameters,
 )
+energy_history = first_call_energy[~np.isnan(first_call_energy)]
+energy_steps = np.flatnonzero(~np.isnan(first_call_energy)) + 1
 
 bond_lengths_squared = np.zeros(len(chain_ids), dtype=np.float64)
 bond_delta = positions[chain_xlink_b[has_chain_pair] - 1] - positions[
@@ -640,13 +646,13 @@ g_bar, dev, fmax, nb = young_modulus_affine(
     box,
     N=chainLength + 1,
     number_of_chains=number_of_linear_chains,
+    b=b,
     axis=2,
 )
-# For N=8, f=3: b=2.636 (doi:10.1103/physreve.76.011803),
-# Rf=9.437 (doi:10.1021/acs.macromol.2c00660).
-correction = 2.636**2 / 9.437
+f = int(functionality)
+denominator = relaxation.get_correction_denominator(functionality, chainLength)
+correction = b**2 / denominator
 g_corrected = g_bar * correction
-f = functionality
 g_ideal = (f - 2) / f
 print(f"Pre-box-relaxation corrected g = {g_corrected:.6e}")
 print(
@@ -659,12 +665,13 @@ np.savez_compressed(
     positions=positions,
     connections=connections,
     box=box,
-    energy_history=np.asarray(relaxation.energy_history),
-    energy_steps=np.asarray(relaxation.energy_steps),
+    energy_history=np.asarray(energy_history),
+    energy_steps=np.asarray(energy_steps),
 )
 print(
     "Equilibration complete. "
     "Positions, connections, box dimensions, and energy history saved to "
     f"{OUTPUT_DIR}"
+    "total time: {:.2f} seconds".format(time() - t0)
 )
 raise SystemExit(0)

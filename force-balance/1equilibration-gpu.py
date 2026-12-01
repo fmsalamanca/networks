@@ -4,8 +4,6 @@ import numpy as np
 from numba import cuda, float64
 import os
 import sys
-import shutil
-import random
 from matplotlib import pyplot as plt
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -13,9 +11,15 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 import network_relaxation_gpu as relaxation
 
+
 OUTPUT_DIR = "output-gpu"
 BROKEN_CONNECTIONS_LOG = os.path.join(OUTPUT_DIR, "broken_connections.txt")
-BFM_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "force-balance"))
+BFM_DATA_DIR = os.path.abspath(
+    os.environ.get(
+        "BFM_DATA_DIR",
+        os.path.join(os.path.dirname(__file__), "..", "force-balance"),
+    )
+)
 BFM_EXTRACTED_TABLES_DIR = os.path.join(BFM_DATA_DIR, "extracted_tables")
 POSITIONS_FILE = "crosslinks-positions.txt"
 CONNECTIONS_FILE = "connected_xlinks.txt"
@@ -594,14 +598,17 @@ if not np.array_equal(
     )
 
 L_prev = box_x
-first_call_energy = np.full(10000, np.nan, dtype=np.float64)
+b = relaxation.COMMON_RELAXATION_B
+relaxation_parameters = relaxation.common_relaxation_kwargs(chainLength + 1)
+first_call_energy = np.full(
+    relaxation_parameters["max_steps"], np.nan, dtype=np.float64
+)
 positions = relaxation.func_analytical(
     positions,
     connections,
     box,
-    N=chainLength + 1,
-    tolerance=1e-8,
     energy_output=first_call_energy,
+    **relaxation_parameters,
 )
 energy_history = first_call_energy[~np.isnan(first_call_energy)]
 energy_steps = np.flatnonzero(~np.isnan(first_call_energy)) + 1
@@ -639,13 +646,13 @@ g_bar, dev, fmax, nb = young_modulus_affine(
     box,
     N=chainLength + 1,
     number_of_chains=number_of_linear_chains,
+    b=b,
     axis=2,
 )
-# For N=8, f=3: b=2.636 (doi:10.1103/physreve.76.011803),
-# Rf=9.437 (doi:10.1021/acs.macromol.2c00660).
-correction = 2.636**2 / 9.437
+f = int(functionality)
+denominator = relaxation.get_correction_denominator(functionality, chainLength)
+correction = b**2 / denominator
 g_corrected = g_bar * correction
-f = functionality
 g_ideal = (f - 2) / f
 print(f"Pre-box-relaxation corrected g = {g_corrected:.6e}")
 print(
@@ -665,5 +672,6 @@ print(
     "Equilibration complete. "
     "Positions, connections, box dimensions, and energy history saved to "
     f"{OUTPUT_DIR}"
+    "total time: {:.2f} seconds".format(time() - t0)
 )
 raise SystemExit(0)

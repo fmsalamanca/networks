@@ -567,9 +567,8 @@ with np.load(state_path, allow_pickle=False) as state:
     positions = state["positions"].copy()
     connections = state["connections"].copy()
     box = state["box"].copy()
-    relaxation.energy_history[:] = state["energy_history"].tolist()
-    relaxation.energy_steps[:] = state["energy_steps"].tolist()
-relaxation.energy_recorded = True
+    energy_history = state["energy_history"].copy()
+    energy_steps = state["energy_steps"].copy()
 if positions.ndim != 2 or positions.shape[1] != 3 or box.shape != (3,):
     raise ValueError(f"{state_path} contains invalid positions or box data.")
 if connections.ndim != 2 or connections.shape[0] != len(positions):
@@ -687,9 +686,9 @@ def relax_box_uniaxial(positions, connections, box, N=None):
     raise RuntimeError('Secant method did not converge')
 
 positions,stress,box = relax_box_uniaxial(positions,connections,box,N=chainLength+1)
-if relaxation.energy_history:
+if energy_history.size > 0:
     plt.figure()
-    plt.plot(np.log(relaxation.energy_steps), relaxation.energy_history)
+    plt.plot(np.log(energy_steps), energy_history)
     plt.xlabel("log(MCS)")
     plt.ylabel("Total energy (kT)")
     plt.savefig(os.path.join(OUTPUT_DIR, "energy_vs_logmcs.png"))

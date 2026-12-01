@@ -1,12 +1,59 @@
+import json
 import math
+from pathlib import Path
 
 import numpy as np
 from numba import cuda, float64
 
+import warnings
+from numba.core.errors import NumbaPerformanceWarning
 
-energy_history = []
-energy_steps = []
-energy_recorded = False
+warnings.filterwarnings(
+    "ignore",
+    message=r"Grid size 1 will likely result in GPU under-utilization due to low occupancy\.",
+    category=NumbaPerformanceWarning,
+)
+
+COMMON_RELAXATION_MAX_STEPS = 100000
+COMMON_RELAXATION_B = 2.636
+COMMON_RELAXATION_DISPLACEMENT_TOLERANCE = 1e-8
+CORRECTION_DENOMINATORS_FILE = Path(__file__).with_name(
+    "network_correction_denominators.json"
+)
+
+
+def common_relaxation_kwargs(N):
+    return {
+        "max_steps": COMMON_RELAXATION_MAX_STEPS,
+        "b": COMMON_RELAXATION_B,
+        "N": N,
+        "displacement_tolerance": COMMON_RELAXATION_DISPLACEMENT_TOLERANCE,
+    }
+
+
+def get_correction_denominator(functionality, chain_length):
+    try:
+        f = int(functionality)
+        N = int(chain_length)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("functionality and chain_length must be integers.") from error
+    if f != functionality or N != chain_length:
+        raise ValueError("functionality and chain_length must be integers.")
+
+    with CORRECTION_DENOMINATORS_FILE.open(encoding="utf-8") as denominator_file:
+        correction_denominators = json.load(denominator_file)
+    try:
+        denominator = float(correction_denominators[str(f)][str(N)])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(
+            f"Missing or invalid correction denominator for f={f}, N={N} in "
+            f"{CORRECTION_DENOMINATORS_FILE}."
+        ) from error
+    if not np.isfinite(denominator) or denominator <= 0:
+        raise ValueError(
+            f"Correction denominator for f={f}, N={N} must be finite and positive."
+        )
+    return denominator
 
 
 @cuda.jit(device=True)
@@ -40,6 +87,7 @@ def _relax_step_kernel(
     b,
     step_scale,
     new_positions,
+    row_displacements,
 ):
     row_slot = cuda.grid(1)
     if row_slot >= row_order.shape[0]:
@@ -64,25 +112,31 @@ def _relax_step_kernel(
             delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
             delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
             delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
-            if i != conn_val:
-                distance = math.sqrt(delta0**2 + delta1**2 + delta2**2)
-                normalized_extension = distance / (b * N)
-                bond_damping = BB(normalized_extension) * step_scale
-                sum_delta0 += bond_damping * delta0
-                sum_delta1 += bond_damping * delta1
-                sum_delta2 += bond_damping * delta2
-                count += 1
+            distance = math.sqrt(delta0**2 + delta1**2 + delta2**2)
+            normalized_extension = distance / (b * N)
+            bond_damping = BB(normalized_extension) * step_scale
+            sum_delta0 += bond_damping * delta0
+            sum_delta1 += bond_damping * delta1
+            sum_delta2 += bond_damping * delta2
+            count += int(i != conn_val)
 
-    if count > 0:
-        new_pos0 = pos0 + sum_delta0 / count
-        new_pos1 = pos1 + sum_delta1 / count
-        new_pos2 = pos2 + sum_delta2 / count
-        new_pos0 -= box[0] * math.floor(new_pos0 / box[0])
-        new_pos1 -= box[1] * math.floor(new_pos1 / box[1])
-        new_pos2 -= box[2] * math.floor(new_pos2 / box[2])
-        new_positions[i, 0] = new_pos0
-        new_positions[i, 1] = new_pos1
-        new_positions[i, 2] = new_pos2
+    total_mass = count + 1
+    new_pos0 = pos0 + sum_delta0 / total_mass
+    new_pos1 = pos1 + sum_delta1 / total_mass
+    new_pos2 = pos2 + sum_delta2 / total_mass
+    new_pos0 -= box[0] * math.floor(new_pos0 / box[0])
+    new_pos1 -= box[1] * math.floor(new_pos1 / box[1])
+    new_pos2 -= box[2] * math.floor(new_pos2 / box[2])
+    new_positions[i, 0] = new_pos0
+    new_positions[i, 1] = new_pos1
+    new_positions[i, 2] = new_pos2
+    move0 = new_pos0 - pos0
+    move1 = new_pos1 - pos1
+    move2 = new_pos2 - pos2
+    move0 -= box[0] * math.floor(move0 / box[0] + 0.5)
+    move1 -= box[1] * math.floor(move1 / box[1] + 0.5)
+    move2 -= box[2] * math.floor(move2 / box[2] + 0.5)
+    row_displacements[row] = math.sqrt(move0**2 + move1**2 + move2**2)
 
 
 @cuda.jit
@@ -91,17 +145,14 @@ def _analytical_relax_step_kernel(
     connections,
     row_order,
     box,
-    N,
-    b,
     new_positions,
-    row_energies,
+    row_displacements,
 ):
     row_slot = cuda.grid(1)
     if row_slot >= row_order.shape[0]:
         return
 
     row = row_order[row_slot]
-    row_energies[row] = 0.0
     source = connections[row, 0]
     pos0 = positions[source, 0]
     pos1 = positions[source, 1]
@@ -109,7 +160,6 @@ def _analytical_relax_step_kernel(
     sum_delta0 = 0.0
     sum_delta1 = 0.0
     sum_delta2 = 0.0
-    sum_distance_squared = 0.0
     neighbor_count = 0
 
     for column in range(1, connections.shape[1]):
@@ -124,21 +174,25 @@ def _analytical_relax_step_kernel(
             sum_delta0 += delta0
             sum_delta1 += delta1
             sum_delta2 += delta2
-            sum_distance_squared += delta0**2 + delta1**2 + delta2**2
-            if source != neighbor:
-                neighbor_count += 1
+            neighbor_count += int(source != neighbor)
 
-    if neighbor_count > 0:
-        new_pos0 = pos0 + sum_delta0 / neighbor_count
-        new_pos1 = pos1 + sum_delta1 / neighbor_count
-        new_pos2 = pos2 + sum_delta2 / neighbor_count
-        new_pos0 -= box[0] * math.floor(new_pos0 / box[0])
-        new_pos1 -= box[1] * math.floor(new_pos1 / box[1])
-        new_pos2 -= box[2] * math.floor(new_pos2 / box[2])
-        new_positions[source, 0] = new_pos0
-        new_positions[source, 1] = new_pos1
-        new_positions[source, 2] = new_pos2
-        row_energies[row] = 1.5 * sum_distance_squared / (N * b**2)
+    total_mass = neighbor_count + 1
+    new_pos0 = pos0 + sum_delta0 / total_mass
+    new_pos1 = pos1 + sum_delta1 / total_mass
+    new_pos2 = pos2 + sum_delta2 / total_mass
+    new_pos0 -= box[0] * math.floor(new_pos0 / box[0])
+    new_pos1 -= box[1] * math.floor(new_pos1 / box[1])
+    new_pos2 -= box[2] * math.floor(new_pos2 / box[2])
+    new_positions[source, 0] = new_pos0
+    new_positions[source, 1] = new_pos1
+    new_positions[source, 2] = new_pos2
+    move0 = new_pos0 - pos0
+    move1 = new_pos1 - pos1
+    move2 = new_pos2 - pos2
+    move0 -= box[0] * math.floor(move0 / box[0] + 0.5)
+    move1 -= box[1] * math.floor(move1 / box[1] + 0.5)
+    move2 -= box[2] * math.floor(move2 / box[2] + 0.5)
+    row_displacements[row] = math.sqrt(move0**2 + move1**2 + move2**2)
 
 
 @cuda.jit
@@ -191,6 +245,34 @@ def _reduce_energy_kernel(row_energies, total_energy, count):
         total_energy[0] = shared[0]
 
 
+@cuda.jit
+def _reduce_max_displacement_kernel(row_displacements, max_displacement, count):
+    thread = cuda.threadIdx.x
+    partial = 0.0
+    index = thread
+    while index < count:
+        value = row_displacements[index]
+        if not math.isfinite(value):
+            partial = math.inf
+        elif value > partial:
+            partial = value
+        index += cuda.blockDim.x
+
+    shared = cuda.shared.array(shape=256, dtype=float64)
+    shared[thread] = partial
+    cuda.syncthreads()
+
+    stride = cuda.blockDim.x // 2
+    while stride > 0:
+        if thread < stride and shared[thread + stride] > shared[thread]:
+            shared[thread] = shared[thread + stride]
+        cuda.syncthreads()
+        stride //= 2
+
+    if thread == 0:
+        max_displacement[0] = shared[0]
+
+
 def func(
     positions,
     connections,
@@ -198,12 +280,10 @@ def func(
     max_steps=100000,
     b=2.636,
     N=None,
-    tolerance=1e-8,
+    displacement_tolerance=COMMON_RELAXATION_DISPLACEMENT_TOLERANCE,
+    energy_output=None,
 ):
-    """Relax the network using finite-extensibility damping per chain bond."""
-    global energy_recorded
-    record_energy = not energy_recorded
-    energy_recorded = True
+    """Relax with damping; stop when maximum per-particle movement converges."""
     if connections.shape[0] == 0:
         return positions.copy()
     if N is None:
@@ -223,6 +303,8 @@ def func(
     device_row_order = cuda.device_array(connections.shape[0], dtype=np.int32)
     row_energies = cuda.device_array(connections.shape[0], dtype=np.float64)
     total_energy = cuda.device_array(1, dtype=np.float64)
+    row_displacements = cuda.device_array(connections.shape[0], dtype=np.float64)
+    max_displacement_device = cuda.device_array(1, dtype=np.float64)
 
     step = 0
     _energy_per_row_kernel[blocks, threads_per_block](
@@ -232,7 +314,7 @@ def func(
         row_energies, total_energy, connections.shape[0]
     )
     current_energy = total_energy.copy_to_host()[0]
-    energy_diff = np.inf
+    max_displacement = 0.0
     while step < max_steps:
         step_scale = 1.0
         backtracks = 0
@@ -249,7 +331,14 @@ def func(
                 b,
                 step_scale,
                 next_positions,
+                row_displacements,
             )
+            _reduce_max_displacement_kernel[1, threads_per_block](
+                row_displacements,
+                max_displacement_device,
+                connections.shape[0],
+            )
+            candidate_max_displacement = max_displacement_device.copy_to_host()[0]
             _energy_per_row_kernel[blocks, threads_per_block](
                 next_positions, device_connections, device_box, N, b, row_energies
             )
@@ -257,7 +346,6 @@ def func(
                 row_energies, total_energy, connections.shape[0]
             )
             candidate_energy = total_energy.copy_to_host()[0]
-            energy_diff = abs(current_energy - candidate_energy)
             if np.isfinite(candidate_energy) and candidate_energy <= current_energy:
                 break
             if backtracks == 32:
@@ -270,18 +358,19 @@ def func(
 
         device_positions, next_positions = next_positions, device_positions
         current_energy = candidate_energy
+        max_displacement = candidate_max_displacement
+        if energy_output is not None:
+            energy_output[step] = current_energy
         step += 1
-        if record_energy:
-            energy_steps.append(step)
-            energy_history.append(current_energy)
 
-        if energy_diff < tolerance:
+        if max_displacement < displacement_tolerance:
             break
 
     accumulated_squared_displacements = 2.0 * N * b**2 * current_energy / 3.0
     print(
         f"Equilibration finished in {step} steps with "
-        f"energy difference={energy_diff:.30f}, final energy={current_energy:.0f}, "
+        f"max displacement={max_displacement:.3e}, "
+        f"final energy={current_energy:.0f}, "
         "and accumulated squared displacements="
         f"{accumulated_squared_displacements:.8e}"
     )
@@ -292,13 +381,13 @@ def func_analytical(
     positions,
     connections,
     box,
-    max_steps=10000,
+    max_steps=100000,
     b=2.636,
     N=None,
-    tolerance=1e-4,
     energy_output=None,
+    displacement_tolerance=COMMON_RELAXATION_DISPLACEMENT_TOLERANCE,
 ):
-    """Relax by the undamped analytical center-of-mass update."""
+    """Relax locally; stop when maximum per-particle movement converges."""
     if connections.shape[0] == 0:
         return positions.copy()
     if N is None:
@@ -316,9 +405,18 @@ def func_analytical(
     device_row_order = cuda.device_array(connections.shape[0], dtype=np.int32)
     row_energies = cuda.device_array(connections.shape[0], dtype=np.float64)
     total_energy = cuda.device_array(1, dtype=np.float64)
+    row_displacements = cuda.device_array(connections.shape[0], dtype=np.float64)
+    max_displacement_device = cuda.device_array(1, dtype=np.float64)
 
     step = 0
-    previous_energy = np.inf
+    _energy_per_row_kernel[blocks, threads_per_block](
+        device_positions, device_connections, device_box, N, b, row_energies
+    )
+    _reduce_energy_kernel[1, threads_per_block](
+        row_energies, total_energy, connections.shape[0]
+    )
+    current_energy = total_energy.copy_to_host()[0]
+    max_displacement = 0.0
     while step < max_steps:
         next_positions.copy_to_device(device_positions)
         row_order = np.random.permutation(connections.shape[0]).astype(np.int32)
@@ -328,27 +426,34 @@ def func_analytical(
             device_connections,
             device_row_order,
             device_box,
-            N,
-            b,
             next_positions,
-            row_energies,
+            row_displacements,
+        )
+        _reduce_max_displacement_kernel[1, threads_per_block](
+            row_displacements,
+            max_displacement_device,
+            connections.shape[0],
+        )
+        max_displacement = max_displacement_device.copy_to_host()[0]
+        _energy_per_row_kernel[blocks, threads_per_block](
+            next_positions, device_connections, device_box, N, b, row_energies
         )
         _reduce_energy_kernel[1, threads_per_block](
             row_energies, total_energy, connections.shape[0]
         )
-        current_energy = total_energy.copy_to_host()[0]
+        candidate_energy = total_energy.copy_to_host()[0]
+        current_energy = candidate_energy
+        device_positions, next_positions = next_positions, device_positions
         if energy_output is not None:
             energy_output[step] = current_energy
 
-        energy_diff = abs(previous_energy - current_energy)
-        device_positions, next_positions = next_positions, device_positions
-        if energy_diff < tolerance:
-            break
-        previous_energy = current_energy
         step += 1
+        if max_displacement < displacement_tolerance:
+            break
 
     print(
         f"Equilibration finished in {step} steps with "
-        f"energy difference={energy_diff:.30f} and final energy={current_energy:.0f}"
+        f"max displacement={max_displacement:.3e}, "
+        f"and final energy={current_energy:.0f}"
     )
     return device_positions.copy_to_host()
