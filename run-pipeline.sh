@@ -2,7 +2,7 @@
 
 # ── Configuration ────────────────────────────────────────────────
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="${ROOT_DIR:-/home/fernando/projects/stick/f3/N8}"
+ROOT_DIR="${ROOT_DIR:-/home/fernando/projects/stick/f6/N8}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-${ROOT_DIR%/}-pipeline-output-FBFE}"
 EXTRACT_SCRIPT="${EXTRACT_SCRIPT:-$SCRIPT_DIR/finite-ext/0extractPosConn.py}"
 EQUILIBRATION_SCRIPT="${EQUILIBRATION_SCRIPT:-$SCRIPT_DIR/finite-ext/1equilibration-gpu.py}"

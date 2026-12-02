@@ -65,73 +65,58 @@ def _relax_sweeps(
     energy_diff = np.inf
 
     while step < max_steps:
-        step_scale = 1.0
-        backtracks = 0
         row_order = np.arange(connections.shape[0])
         np.random.shuffle(row_order)
 
-        while True:
-            new_positions = positions.copy()
-            for row_slot in range(row_order.shape[0]):
-                row = row_order[row_slot]
-                source = connections[row, 0]
-                sum_delta0 = 0.0
-                sum_delta1 = 0.0
-                sum_delta2 = 0.0
-                moving_neighbor_count = 0
+        new_positions = positions.copy()
+        for row_slot in range(row_order.shape[0]):
+            row = row_order[row_slot]
+            source = connections[row, 0]
+            sum_delta0 = 0.0
+            sum_delta1 = 0.0
+            sum_delta2 = 0.0
+            moving_neighbor_count = 0
 
-                for column in range(1, connections.shape[1]):
-                    neighbor = connections[row, column]
-                    if (
-                        neighbor < 0
-                        or neighbor >= positions.shape[0]
-                        or neighbor == source
-                    ):
-                        continue
-
-                    delta0 = positions[neighbor, 0] - positions[source, 0]
-                    delta1 = positions[neighbor, 1] - positions[source, 1]
-                    delta2 = positions[neighbor, 2] - positions[source, 2]
-                    delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
-                    delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
-                    delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
-                    distance = math.sqrt(delta0**2 + delta1**2 + delta2**2)
-                    normalized_extension = distance / (b * N)
-                    effective_damping = BB(normalized_extension) * step_scale
-                    sum_delta0 += effective_damping * delta0
-                    sum_delta1 += effective_damping * delta1
-                    sum_delta2 += effective_damping * delta2
-                    moving_neighbor_count += 1
-
-                if moving_neighbor_count == 0:
+            for column in range(1, connections.shape[1]):
+                neighbor = connections[row, column]
+                if (
+                    neighbor < 0
+                    or neighbor >= positions.shape[0]
+                    or neighbor == source
+                ):
                     continue
 
-                candidate0 = (
-                    positions[source, 0] + sum_delta0 / moving_neighbor_count
-                )
-                candidate1 = (
-                    positions[source, 1] + sum_delta1 / moving_neighbor_count
-                )
-                candidate2 = (
-                    positions[source, 2] + sum_delta2 / moving_neighbor_count
-                )
-                candidate0 -= box[0] * math.floor(candidate0 / box[0])
-                candidate1 -= box[1] * math.floor(candidate1 / box[1])
-                candidate2 -= box[2] * math.floor(candidate2 / box[2])
-                new_positions[source, 0] = candidate0
-                new_positions[source, 1] = candidate1
-                new_positions[source, 2] = candidate2
+                delta0 = positions[neighbor, 0] - positions[source, 0]
+                delta1 = positions[neighbor, 1] - positions[source, 1]
+                delta2 = positions[neighbor, 2] - positions[source, 2]
+                delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
+                delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
+                delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
+                distance = math.sqrt(delta0**2 + delta1**2 + delta2**2)
+                normalized_extension = distance / (b * N)
+                effective_damping = BB(normalized_extension)
+                sum_delta0 += effective_damping * delta0
+                sum_delta1 += effective_damping * delta1
+                sum_delta2 += effective_damping * delta2
+                moving_neighbor_count += 1
 
-            candidate_energy = _compute_total_energy(
-                new_positions, connections, box, N, b
-            )
-            energy_diff = abs(current_energy - candidate_energy)
-            if np.isfinite(candidate_energy) and candidate_energy <= current_energy:
-                break
-            if backtracks == 32:
-                break
-            step_scale *= 0.5
-            backtracks += 1
+            if moving_neighbor_count == 0:
+                continue
+
+            candidate0 = positions[source, 0] + sum_delta0 / moving_neighbor_count
+            candidate1 = positions[source, 1] + sum_delta1 / moving_neighbor_count
+            candidate2 = positions[source, 2] + sum_delta2 / moving_neighbor_count
+            candidate0 -= box[0] * math.floor(candidate0 / box[0])
+            candidate1 -= box[1] * math.floor(candidate1 / box[1])
+            candidate2 -= box[2] * math.floor(candidate2 / box[2])
+            new_positions[source, 0] = candidate0
+            new_positions[source, 1] = candidate1
+            new_positions[source, 2] = candidate2
+
+        candidate_energy = _compute_total_energy(
+            new_positions, connections, box, N, b
+        )
+        energy_diff = abs(current_energy - candidate_energy)
 
         if not np.isfinite(candidate_energy) or candidate_energy > current_energy:
             break
