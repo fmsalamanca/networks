@@ -1,4 +1,4 @@
-from time import time
+import time
 import math
 import numpy as np
 from numba import cuda, float64
@@ -444,7 +444,7 @@ def young_modulus_affine(
 
 ###################################################
 
-t0 = time()
+t0 = time.time()
 params = {}
 with open(SYSTEM_FILE, "r") as f:
     for line in f:
@@ -660,6 +660,18 @@ print(
     f"(ideal chain model with f = {f})"
 )
 
+run_name = os.path.basename(os.path.normpath(os.getcwd()))
+total_squared_distances = float(np.sum(bond_lengths_squared))
+with open(os.path.join(OUTPUT_DIR, "equilibration_summary.txt"), "w") as summary_file:
+    summary_file.write(f"f = {f}\n")
+    summary_file.write(f"N = {chainLength}\n")
+    summary_file.write(f"run = {run_name}\n")
+    summary_file.write(f"g_bar = {g_bar:.17g}\n")
+    summary_file.write(f"g_ideal = {g_ideal:.17g}\n")
+    summary_file.write(f"g_corrected = {g_corrected:.17g}\n")
+    summary_file.write(f"g/g_ideal = {g_corrected/g_ideal:.17g}\n")
+    summary_file.write(f"total_squared_distances_after_equilibration = {total_squared_distances:.17g}\n")
+
 np.savez_compressed(
     os.path.join(OUTPUT_DIR, "equilibration_state.npz"),
     positions=positions,
@@ -668,10 +680,7 @@ np.savez_compressed(
     energy_history=np.asarray(energy_history),
     energy_steps=np.asarray(energy_steps),
 )
-print(
-    "Equilibration complete. "
-    "Positions, connections, box dimensions, and energy history saved to "
-    f"{OUTPUT_DIR}"
-    "total time: {:.2f} seconds".format(time() - t0)
-)
+print("Equilibration complete. ")
+print("Positions, connections, box dimensions, and energy history saved to " f"{OUTPUT_DIR}")
+print(f"Execution time: {time.time() - t0:.2f} seconds")
 raise SystemExit(0)
