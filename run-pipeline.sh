@@ -1,8 +1,18 @@
 #!/bin/bash
 
+SECONDS=0
+print_total_time() {
+    local elapsed_seconds=$SECONDS
+    printf 'Total time: %02d:%02d:%02d\n' \
+        "$((elapsed_seconds / 3600))" \
+        "$(((elapsed_seconds % 3600) / 60))" \
+        "$((elapsed_seconds % 60))"
+}
+trap print_total_time EXIT
+
 # ── Configuration ────────────────────────────────────────────────
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="${ROOT_DIR:-/home/fernando/projects/stick/f6/N8}"
+ROOT_DIR="${ROOT_DIR:-/home/fernando/projects/stick/f3/N8}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-${ROOT_DIR%/}-pipeline-output-FBFE}"
 EXTRACT_SCRIPT="${EXTRACT_SCRIPT:-$SCRIPT_DIR/finite-ext/0extractPosConn.py}"
 EQUILIBRATION_SCRIPT="${EQUILIBRATION_SCRIPT:-$SCRIPT_DIR/finite-ext/1equilibration-gpu.py}"
