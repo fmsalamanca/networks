@@ -95,7 +95,6 @@ def _relax_step_kernel(
     sum_delta0 = pos0 * 0.0
     sum_delta1 = pos1 * 0.0
     sum_delta2 = pos2 * 0.0
-    count = 0
 
     for k in range(1, connections.shape[1]):
         conn_val = connections[row, k]
@@ -109,19 +108,17 @@ def _relax_step_kernel(
             distance = math.sqrt(delta0**2 + delta1**2 + delta2**2)
             normalized_extension = distance / (b * N)
             force_magnitude = BB(normalized_extension, b)
-            if distance > 0.0:
-                force0 = force_magnitude * delta0 / distance
-                force1 = force_magnitude * delta1 / distance
-                force2 = force_magnitude * delta2 / distance
-                sum_delta0 += force0
-                sum_delta1 += force1
-                sum_delta2 += force2
-            count += int(i != conn_val)
 
-    total_mass = count + 1
-    new_pos0 = pos0 + sum_delta0 / total_mass
-    new_pos1 = pos1 + sum_delta1 / total_mass
-    new_pos2 = pos2 + sum_delta2 / total_mass
+            force0 = force_magnitude * delta0 / distance
+            force1 = force_magnitude * delta1 / distance
+            force2 = force_magnitude * delta2 / distance
+            sum_delta0 += force0
+            sum_delta1 += force1
+            sum_delta2 += force2
+
+    new_pos0 = pos0 + sum_delta0
+    new_pos1 = pos1 + sum_delta1
+    new_pos2 = pos2 + sum_delta2
     new_pos0 -= box[0] * math.floor(new_pos0 / box[0])
     new_pos1 -= box[1] * math.floor(new_pos1 / box[1])
     new_pos2 -= box[2] * math.floor(new_pos2 / box[2])
@@ -389,18 +386,8 @@ def func(
             b,
             next_positions,
         )
-        _energy_per_row_kernel[blocks, threads_per_block](
-            next_positions, device_connections, device_box, N, b, row_energies
-        )
-        _reduce_energy_kernel[1, threads_per_block](
-            row_energies, total_energy, connections.shape[0]
-        )
-        candidate_energy = total_energy.copy_to_host()[0]
-
-        device_positions, next_positions = next_positions, device_positions
-        current_energy = candidate_energy
         _bb_force_residual_kernel[blocks, threads_per_block](
-            device_positions,
+            next_positions,
             device_connections,
             device_box,
             N,
@@ -412,7 +399,20 @@ def func(
             max_force_residual_device,
             connections.shape[0],
         )
-        max_force_residual = max_force_residual_device.copy_to_host()[0]
+        candidate_force_residual = max_force_residual_device.copy_to_host()[0]
+        if candidate_force_residual >= max_force_residual:
+            break
+
+        _energy_per_row_kernel[blocks, threads_per_block](
+            next_positions, device_connections, device_box, N, b, row_energies
+        )
+        _reduce_energy_kernel[1, threads_per_block](
+            row_energies, total_energy, connections.shape[0]
+        )
+        current_energy = total_energy.copy_to_host()[0]
+
+        device_positions, next_positions = next_positions, device_positions
+        max_force_residual = candidate_force_residual
         reported_force_residual = max_force_residual
         if energy_output is not None:
             energy_output[step] = current_energy
