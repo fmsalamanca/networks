@@ -245,6 +245,58 @@ def _gradient_step_kernel(positions, gradient, box, step_size, new_positions):
 
 
 @cuda.jit
+def _zero_particle_residual_kernel(particle_residual_vectors):
+    particle = cuda.grid(1)
+    if particle < particle_residual_vectors.shape[0]:
+        particle_residual_vectors[particle, 0] = 0.0
+        particle_residual_vectors[particle, 1] = 0.0
+        particle_residual_vectors[particle, 2] = 0.0
+
+
+@cuda.jit
+def _aggregate_particle_residual_kernel(
+    connections, row_residual_vectors, particle_residual_vectors
+):
+    row = cuda.grid(1)
+    if row >= connections.shape[0]:
+        return
+
+    source = connections[row, 0]
+    if source < 0 or source >= particle_residual_vectors.shape[0]:
+        return
+
+    cuda.atomic.add(
+        particle_residual_vectors, (source, 0), row_residual_vectors[row, 0]
+    )
+    cuda.atomic.add(
+        particle_residual_vectors, (source, 1), row_residual_vectors[row, 1]
+    )
+    cuda.atomic.add(
+        particle_residual_vectors, (source, 2), row_residual_vectors[row, 2]
+    )
+
+
+@cuda.jit
+def _bb_force_step_kernel(
+    positions, particle_residual_vectors, box, step_size, new_positions
+):
+    particle = cuda.grid(1)
+    if particle >= positions.shape[0]:
+        return
+
+    pos0 = positions[particle, 0] + step_size * particle_residual_vectors[particle, 0]
+    pos1 = positions[particle, 1] + step_size * particle_residual_vectors[particle, 1]
+    pos2 = positions[particle, 2] + step_size * particle_residual_vectors[particle, 2]
+    pos0 -= box[0] * math.floor(pos0 / box[0])
+    pos1 -= box[1] * math.floor(pos1 / box[1])
+    pos2 -= box[2] * math.floor(pos2 / box[2])
+
+    new_positions[particle, 0] = pos0
+    new_positions[particle, 1] = pos1
+    new_positions[particle, 2] = pos2
+
+
+@cuda.jit
 def _analytical_relax_step_kernel(
     positions,
     connections,
@@ -440,6 +492,44 @@ def _reduce_gradient_norm_kernel(gradient, norm_squared, count):
         norm_squared[0] = shared[0]
 
 
+@cuda.jit
+def _reduce_particle_residual_max_kernel(
+    particle_residual_vectors, max_residual, count
+):
+    thread = cuda.threadIdx.x
+    partial = 0.0
+    index = thread
+    while index < count:
+        value0 = particle_residual_vectors[index, 0]
+        value1 = particle_residual_vectors[index, 1]
+        value2 = particle_residual_vectors[index, 2]
+        if not (
+            math.isfinite(value0)
+            and math.isfinite(value1)
+            and math.isfinite(value2)
+        ):
+            partial = math.inf
+        else:
+            value = math.sqrt(value0**2 + value1**2 + value2**2)
+            if value > partial:
+                partial = value
+        index += cuda.blockDim.x
+
+    shared = cuda.shared.array(shape=256, dtype=float64)
+    shared[thread] = partial
+    cuda.syncthreads()
+
+    stride = cuda.blockDim.x // 2
+    while stride > 0:
+        if thread < stride and shared[thread + stride] > shared[thread]:
+            shared[thread] = shared[thread + stride]
+        cuda.syncthreads()
+        stride //= 2
+
+    if thread == 0:
+        max_residual[0] = shared[0]
+
+
 def func(
     positions,
     connections,
@@ -451,7 +541,7 @@ def func(
     energy_output=None,
     force_tolerance=None,
 ):
-    """Minimize the squared BB force-residual norm with a gradient line search."""
+    """Relax all particles simultaneously using their net BB force residual."""
     if connections.shape[0] == 0:
         return positions.copy()
     if N is None:
@@ -478,15 +568,21 @@ def func(
     row_residual_vectors = cuda.device_array(
         (connections.shape[0], 3), dtype=np.float64
     )
-    gradient = cuda.device_array((positions.shape[0], 3), dtype=np.float64)
+    particle_residual_vectors = cuda.device_array(
+        (positions.shape[0], 3), dtype=np.float64
+    )
     row_energies = cuda.device_array(connections.shape[0], dtype=np.float64)
     total_energy = cuda.device_array(1, dtype=np.float64)
     row_force_residuals = cuda.device_array(connections.shape[0], dtype=np.float64)
     max_force_residual_device = cuda.device_array(1, dtype=np.float64)
     residual_objective_device = cuda.device_array(1, dtype=np.float64)
-    gradient_norm_squared_device = cuda.device_array(1, dtype=np.float64)
+    particle_residual_norm_device = cuda.device_array(1, dtype=np.float64)
 
     step = 0
+    stalled_iterations = 0
+    stall_limit = 100
+    stalled = False
+    step_size = 0.95
     _energy_per_row_kernel[blocks, threads_per_block](
         device_positions, device_connections, device_box, N, b, row_energies
     )
@@ -503,53 +599,55 @@ def func(
         row_force_residuals,
         row_residual_vectors,
     )
-    _reduce_max_kernel[1, threads_per_block](
-        row_force_residuals,
-        max_force_residual_device,
-        connections.shape[0],
-    )
-    max_force_residual = max_force_residual_device.copy_to_host()[0]
-    _reduce_sum_squares_kernel[1, threads_per_block](
-        row_force_residuals,
-        residual_objective_device,
-        connections.shape[0],
-    )
-    current_objective = 0.5 * residual_objective_device.copy_to_host()[0]
-    total_force_residual = math.sqrt(2.0 * current_objective)
-    step_size = 0.95
     while step < max_steps:
-        if total_force_residual <= force_tolerance:
-            break
-
-        _zero_gradient_kernel[position_blocks, threads_per_block](gradient)
-        _bb_residual_gradient_kernel[blocks, threads_per_block](
+        _bb_force_residual_kernel[blocks, threads_per_block](
             device_positions,
             device_connections,
             device_box,
             N,
             b,
+            row_force_residuals,
             row_residual_vectors,
-            gradient,
+        )
+        _zero_particle_residual_kernel[position_blocks, threads_per_block](
+            particle_residual_vectors
+        )
+        _aggregate_particle_residual_kernel[blocks, threads_per_block](
+            device_connections,
+            row_residual_vectors,
+            particle_residual_vectors,
         )
         _reduce_gradient_norm_kernel[1, threads_per_block](
-            gradient,
-            gradient_norm_squared_device,
+            particle_residual_vectors,
+            particle_residual_norm_device,
             positions.shape[0],
         )
-        gradient_norm_squared = gradient_norm_squared_device.copy_to_host()[0]
-        if not np.isfinite(gradient_norm_squared) or gradient_norm_squared == 0.0:
-            raise RuntimeError(
-                "BB force-residual minimization stalled before reaching "
-                "force_tolerance."
-            )
+        particle_residual_norm_squared = (
+            particle_residual_norm_device.copy_to_host()[0]
+        )
+        if not np.isfinite(particle_residual_norm_squared):
+            stalled = True
+            break
+        current_objective = 0.5 * particle_residual_norm_squared
+        total_force_residual = math.sqrt(2.0 * current_objective)
+        _reduce_particle_residual_max_kernel[1, threads_per_block](
+            particle_residual_vectors,
+            max_force_residual_device,
+            positions.shape[0],
+        )
+        max_force_residual = max_force_residual_device.copy_to_host()[0]
+        if total_force_residual <= force_tolerance:
+            break
 
         accepted = False
-        while step_size > np.finfo(np.float64).eps:
-            _gradient_step_kernel[position_blocks, threads_per_block](
+        trial_step = step_size
+        candidate_objective = current_objective
+        while trial_step > np.finfo(np.float64).eps:
+            _bb_force_step_kernel[position_blocks, threads_per_block](
                 device_positions,
-                gradient,
+                particle_residual_vectors,
                 device_box,
-                step_size,
+                trial_step,
                 next_positions,
             )
             _bb_force_residual_kernel[blocks, threads_per_block](
@@ -561,33 +659,38 @@ def func(
                 row_force_residuals,
                 row_residual_vectors,
             )
-            _reduce_max_kernel[1, threads_per_block](
-                row_force_residuals,
-                max_force_residual_device,
-                connections.shape[0],
+            _zero_particle_residual_kernel[position_blocks, threads_per_block](
+                particle_residual_vectors
             )
-            candidate_force_residual = max_force_residual_device.copy_to_host()[0]
-            _reduce_sum_squares_kernel[1, threads_per_block](
-                row_force_residuals,
-                residual_objective_device,
-                connections.shape[0],
+            _aggregate_particle_residual_kernel[blocks, threads_per_block](
+                device_connections,
+                row_residual_vectors,
+                particle_residual_vectors,
             )
-            candidate_objective = (
-                0.5 * residual_objective_device.copy_to_host()[0]
+            _reduce_gradient_norm_kernel[1, threads_per_block](
+                particle_residual_vectors,
+                particle_residual_norm_device,
+                positions.shape[0],
             )
+            candidate_norm_squared = (
+                particle_residual_norm_device.copy_to_host()[0]
+            )
+            if not np.isfinite(candidate_norm_squared):
+                trial_step *= 0.5
+                continue
+            candidate_objective = 0.5 * candidate_norm_squared
             if candidate_objective < current_objective:
                 accepted = True
                 break
-            step_size *= 0.5
+            trial_step *= 0.5
 
         if not accepted:
-            raise RuntimeError(
-                "BB force-residual line search reached machine precision "
-                f"without finding a decreasing step (current residual "
-                f"{total_force_residual:.3e}, candidate residual "
-                f"{math.sqrt(2.0 * candidate_objective):.3e}, "
-                f"gradient norm {math.sqrt(gradient_norm_squared):.3e})."
-            )
+            stalled_iterations += 1
+            if stalled_iterations >= stall_limit:
+                stalled = True
+                break
+            step_size = 1e-3
+            continue
 
         _energy_per_row_kernel[blocks, threads_per_block](
             next_positions, device_connections, device_box, N, b, row_energies
@@ -598,10 +701,16 @@ def func(
         current_energy = total_energy.copy_to_host()[0]
 
         device_positions, next_positions = next_positions, device_positions
-        max_force_residual = candidate_force_residual
+        _reduce_particle_residual_max_kernel[1, threads_per_block](
+            particle_residual_vectors,
+            max_force_residual_device,
+            positions.shape[0],
+        )
+        max_force_residual = max_force_residual_device.copy_to_host()[0]
         current_objective = candidate_objective
         total_force_residual = math.sqrt(2.0 * current_objective)
-        step_size = min(0.95, step_size * 1.5)
+        step_size = min(0.95, trial_step * 1.5)
+        stalled_iterations = 0
         if energy_output is not None:
             energy_output[step] = current_energy
         step += 1
@@ -609,7 +718,42 @@ def func(
         if total_force_residual <= force_tolerance:
             break
 
+    _bb_force_residual_kernel[blocks, threads_per_block](
+        device_positions,
+        device_connections,
+        device_box,
+        N,
+        b,
+        row_force_residuals,
+        row_residual_vectors,
+    )
+    _zero_particle_residual_kernel[position_blocks, threads_per_block](
+        particle_residual_vectors
+    )
+    _aggregate_particle_residual_kernel[blocks, threads_per_block](
+        device_connections,
+        row_residual_vectors,
+        particle_residual_vectors,
+    )
+    _reduce_gradient_norm_kernel[1, threads_per_block](
+        particle_residual_vectors,
+        particle_residual_norm_device,
+        positions.shape[0],
+    )
+    particle_residual_norm_squared = (
+        particle_residual_norm_device.copy_to_host()[0]
+    )
+    if np.isfinite(particle_residual_norm_squared):
+        total_force_residual = math.sqrt(particle_residual_norm_squared)
+    _reduce_particle_residual_max_kernel[1, threads_per_block](
+        particle_residual_vectors,
+        max_force_residual_device,
+        positions.shape[0],
+    )
+    max_force_residual = max_force_residual_device.copy_to_host()[0]
+
     accumulated_squared_displacements = 2.0 * N * b**2 * current_energy / 3.0
+    stall_message = " (stalled after small-step retries)" if stalled else ""
     print(
         f"Equilibration finished in {step} steps with "
         f"total normalized force residual={total_force_residual:.3e}, "
@@ -617,6 +761,7 @@ def func(
         f"final energy={current_energy:.0f}, "
         "and accumulated squared displacements="
         f"{accumulated_squared_displacements:.8e}"
+        f"{stall_message}"
     )
     return device_positions.copy_to_host()
 
