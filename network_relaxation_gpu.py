@@ -58,8 +58,6 @@ def get_correction_denominator(functionality, chain_length):
 
 @cuda.jit(device=True)
 def BB(normalized_extension,b=COMMON_RELAXATION_B):
-    if normalized_extension <= 0.0:
-        return 1.0
 
     if normalized_extension < 0.843951:
         inverse_langevin = (

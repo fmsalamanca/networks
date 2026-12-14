@@ -12,19 +12,17 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 from network_relaxation_cpu import func
 
-OUTPUT_DIR = "output"
-BFM_DATA_DIR = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "force-balance")
-)
-BFM_EXTRACTED_TABLES_DIR = os.path.join(BFM_DATA_DIR, "extracted_tables")
-POSITIONS_FILE = "crosslinks-positions.txt"
-CONNECTIONS_FILE = "connected_xlinks.txt"
-SYSTEM_FILE = "system.txt"
+FINITE_EXT_DIR = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_DIR = os.path.join(FINITE_EXT_DIR, "output")
+EXTRACTED_TABLES_DIR = os.path.join(FINITE_EXT_DIR, "extracted_tables")
+POSITIONS_FILE = os.path.join(FINITE_EXT_DIR, "crosslinks-positions.txt")
+CONNECTIONS_FILE = os.path.join(FINITE_EXT_DIR, "connected_xlinks.txt")
+SYSTEM_FILE = os.path.join(FINITE_EXT_DIR, "system.txt")
 BFM_DISTANCE_TABLE_FILE = os.path.join(
-    BFM_EXTRACTED_TABLES_DIR, "crosslink_squared_distances.txt"
+    EXTRACTED_TABLES_DIR, "crosslink_squared_distances.txt"
 )
 BFM_CHAIN_EDGE_FILE = os.path.join(
-    BFM_EXTRACTED_TABLES_DIR, "crosslink_chain_edges.txt"
+    EXTRACTED_TABLES_DIR, "crosslink_chain_edges.txt"
 )
 
 def breakage_potential(positions, connections, box, U_crit,b=2.636,N=None,log_file=None):

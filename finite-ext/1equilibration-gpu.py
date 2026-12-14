@@ -11,23 +11,18 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 import network_relaxation_gpu as relaxation
 
-OUTPUT_DIR = "output-gpu"
+FINITE_EXT_DIR = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_DIR = os.path.join(FINITE_EXT_DIR, "output-gpu")
 BROKEN_CONNECTIONS_LOG = os.path.join(OUTPUT_DIR, "broken_connections.txt")
-BFM_DATA_DIR = os.path.abspath(
-    os.environ.get(
-        "BFM_DATA_DIR",
-        os.path.join(os.path.dirname(__file__), "..", "force-balance"),
-    )
-)
-BFM_EXTRACTED_TABLES_DIR = os.path.join(BFM_DATA_DIR, "extracted_tables")
-POSITIONS_FILE = "crosslinks-positions.txt"
-CONNECTIONS_FILE = "connected_xlinks.txt"
-SYSTEM_FILE = "system.txt"
+EXTRACTED_TABLES_DIR = os.path.join(FINITE_EXT_DIR, "extracted_tables")
+POSITIONS_FILE = os.path.join(FINITE_EXT_DIR, "crosslinks-positions.txt")
+CONNECTIONS_FILE = os.path.join(FINITE_EXT_DIR, "connected_xlinks.txt")
+SYSTEM_FILE = os.path.join(FINITE_EXT_DIR, "system.txt")
 BFM_DISTANCE_TABLE_FILE = os.path.join(
-    BFM_EXTRACTED_TABLES_DIR, "crosslink_squared_distances.txt"
+    EXTRACTED_TABLES_DIR, "crosslink_squared_distances.txt"
 )
 BFM_CHAIN_EDGE_FILE = os.path.join(
-    BFM_EXTRACTED_TABLES_DIR, "crosslink_chain_edges.txt"
+    EXTRACTED_TABLES_DIR, "crosslink_chain_edges.txt"
 )
 @cuda.jit
 def _breakage_candidates_kernel(positions, connections, box, N, b, U_crit, candidates, slot_count):

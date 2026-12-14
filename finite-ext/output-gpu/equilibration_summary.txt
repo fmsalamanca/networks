@@ -1,0 +1,8 @@
+f = 6
+N = 8.0
+run = finite-ext
+g_bar = 0.8623638461326063
+g_ideal = 0.66666666666666663
+g_corrected = 0.55431375905615454
+g/g_ideal = 0.83147063858423187
+total_squared_distances_after_equilibration = 6785693.7096426003
