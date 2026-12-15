@@ -2,4 +2,6 @@
 /exc-vol/Snapshots1.bfm
 /exc-vol/avpos.dat
 /exc-vol/avpos_from_snapshots.dat
+/exc-vol/rj2_from_avpos.dat
+/exc-vol/gamma_from_rj2.dat
 /exc-vol/__pycache__/
