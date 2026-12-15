@@ -1,0 +1,5 @@
+# Large local simulation inputs and generated reference tables
+/exc-vol/Snapshots1.bfm
+/exc-vol/avpos.dat
+/exc-vol/avpos_from_snapshots.dat
+/exc-vol/__pycache__/
