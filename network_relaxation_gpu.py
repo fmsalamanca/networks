@@ -295,60 +295,68 @@ def _bb_force_step_kernel(
 
 
 @cuda.jit
-def _analytical_relax_step_kernel(
+def _analytical_relax_step_kernel_fixed(
     positions,
     connections,
-    row_order,
     box,
     new_positions,
-    row_displacements,
+    particle_displacements,
+    particle_first_row,
+    particle_last_row,
 ):
-    row_slot = cuda.grid(1)
-    if row_slot >= row_order.shape[0]:
+    particle = cuda.grid(1)
+    if particle >= positions.shape[0]:          # Bug C fix
+        return
+    if particle_first_row[particle] == particle_last_row[particle]:
+        # Isolated particle: no bonds, stays put
+        new_positions[particle, 0] = positions[particle, 0]
+        new_positions[particle, 1] = positions[particle, 1]
+        new_positions[particle, 2] = positions[particle, 2]
+        particle_displacements[particle] = 0.0  # Bug B fix
         return
 
-    row = row_order[row_slot]
-    source = connections[row, 0]
-    pos0 = positions[source, 0]
-    pos1 = positions[source, 1]
-    pos2 = positions[source, 2]
+    pos0 = positions[particle, 0]
+    pos1 = positions[particle, 1]
+    pos2 = positions[particle, 2]
     sum_delta0 = 0.0
     sum_delta1 = 0.0
     sum_delta2 = 0.0
     neighbor_count = 0
 
-    for column in range(1, connections.shape[1]):
-        neighbor = connections[row, column]
-        if neighbor >= 0 and neighbor < positions.shape[0]:
-            delta0 = positions[neighbor, 0] - pos0
-            delta1 = positions[neighbor, 1] - pos1
-            delta2 = positions[neighbor, 2] - pos2
-            delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
-            delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
-            delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
-            sum_delta0 += delta0
-            sum_delta1 += delta1
-            sum_delta2 += delta2
-            neighbor_count += int(source != neighbor)
+    for row in range(particle_first_row[particle], particle_last_row[particle]):
+        for column in range(1, connections.shape[1]):
+            neighbor = connections[row, column]
+            if neighbor >= 0 and neighbor < positions.shape[0]:
+                delta0 = positions[neighbor, 0] - pos0
+                delta1 = positions[neighbor, 1] - pos1
+                delta2 = positions[neighbor, 2] - pos2
+                delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
+                delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
+                delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
+                sum_delta0 += delta0
+                sum_delta1 += delta1
+                sum_delta2 += delta2
+                neighbor_count += int(particle != neighbor)
 
     total_mass = neighbor_count + 1
-    new_pos0 = pos0 + sum_delta0 / total_mass
-    new_pos1 = pos1 + sum_delta1 / total_mass
-    new_pos2 = pos2 + sum_delta2 / total_mass
-    new_pos0 -= box[0] * math.floor(new_pos0 / box[0])
-    new_pos1 -= box[1] * math.floor(new_pos1 / box[1])
-    new_pos2 -= box[2] * math.floor(new_pos2 / box[2])
-    new_positions[source, 0] = new_pos0
-    new_positions[source, 1] = new_pos1
-    new_positions[source, 2] = new_pos2
-    move0 = new_pos0 - pos0
-    move1 = new_pos1 - pos1
-    move2 = new_pos2 - pos2
+    new0 = pos0 + sum_delta0 / total_mass
+    new1 = pos1 + sum_delta1 / total_mass
+    new2 = pos2 + sum_delta2 / total_mass
+    new0 -= box[0] * math.floor(new0 / box[0])
+    new1 -= box[1] * math.floor(new1 / box[1])
+    new2 -= box[2] * math.floor(new2 / box[2])
+    new_positions[particle, 0] = new0
+    new_positions[particle, 1] = new1
+    new_positions[particle, 2] = new2
+    move0 = new0 - pos0
+    move1 = new1 - pos1
+    move2 = new2 - pos2
     move0 -= box[0] * math.floor(move0 / box[0] + 0.5)
     move1 -= box[1] * math.floor(move1 / box[1] + 0.5)
     move2 -= box[2] * math.floor(move2 / box[2] + 0.5)
-    row_displacements[row] = math.sqrt(move0**2 + move1**2 + move2**2)
-
+    particle_displacements[particle] = math.sqrt(   # Bug A fix: index by particle
+        move0**2 + move1**2 + move2**2
+    )
 
 @cuda.jit
 def _energy_per_row_kernel(positions, connections, box, N, b, row_energies):
@@ -764,6 +772,14 @@ def func(
     return device_positions.copy_to_host()
 
 
+def _build_particle_row_indices(connections, n_particles):
+    sources = connections[:, 0]
+    ids = np.arange(n_particles)
+    first_row = np.searchsorted(sources, ids, side="left").astype(np.int32)
+    last_row  = np.searchsorted(sources, ids, side="right").astype(np.int32)
+    return first_row, last_row   # absent particles: first == last
+
+
 def func_analytical(
     positions,
     connections,
@@ -783,16 +799,30 @@ def func_analytical(
     positions = np.ascontiguousarray(positions)
     connections = np.ascontiguousarray(connections)
     box = np.ascontiguousarray(box)
+
+    # Ensure connections sorted by source
+    if not np.all(connections[:-1, 0] <= connections[1:, 0]):
+        connections = connections[np.lexsort(
+            (connections[:, 1], connections[:, 0])
+        )]
+
+    # Build per-particle row indices
+    first_row, last_row = _build_particle_row_indices(connections, positions.shape[0])
+    device_first_row = cuda.to_device(first_row)
+    device_last_row = cuda.to_device(last_row)
+
+    n_particles = positions.shape[0]
     threads_per_block = 256
+    particle_blocks = (n_particles + threads_per_block - 1) // threads_per_block
     blocks = (connections.shape[0] + threads_per_block - 1) // threads_per_block
+
     device_positions = cuda.to_device(positions)
     device_connections = cuda.to_device(connections)
     device_box = cuda.to_device(box)
     next_positions = cuda.device_array_like(device_positions)
-    device_row_order = cuda.device_array(connections.shape[0], dtype=np.int32)
     row_energies = cuda.device_array(connections.shape[0], dtype=np.float64)
     total_energy = cuda.device_array(1, dtype=np.float64)
-    row_displacements = cuda.device_array(connections.shape[0], dtype=np.float64)
+    particle_displacements = cuda.device_array(n_particles, dtype=np.float64)
     max_displacement_device = cuda.device_array(1, dtype=np.float64)
 
     step = 0
@@ -804,33 +834,38 @@ def func_analytical(
     )
     current_energy = total_energy.copy_to_host()[0]
     max_displacement = 0.0
+
     while step < max_steps:
-        next_positions.copy_to_device(device_positions)
-        row_order = np.random.permutation(connections.shape[0]).astype(np.int32)
-        device_row_order.copy_to_device(row_order)
-        _analytical_relax_step_kernel[blocks, threads_per_block](
+        # Bug D fix: removed the spurious next_positions.copy_to_device(device_positions)
+
+        _analytical_relax_step_kernel_fixed[
+            particle_blocks, threads_per_block
+        ](
             device_positions,
             device_connections,
-            device_row_order,
             device_box,
             next_positions,
-            row_displacements,
+            particle_displacements,
+            device_first_row,
+            device_last_row,
         )
+
         _reduce_max_kernel[1, threads_per_block](
-            row_displacements,
+            particle_displacements,
             max_displacement_device,
-            connections.shape[0],
+            n_particles,
         )
         max_displacement = max_displacement_device.copy_to_host()[0]
+
         _energy_per_row_kernel[blocks, threads_per_block](
             next_positions, device_connections, device_box, N, b, row_energies
         )
         _reduce_energy_kernel[1, threads_per_block](
             row_energies, total_energy, connections.shape[0]
         )
-        candidate_energy = total_energy.copy_to_host()[0]
-        current_energy = candidate_energy
+        current_energy = total_energy.copy_to_host()[0]
         device_positions, next_positions = next_positions, device_positions
+
         if energy_output is not None:
             energy_output[step] = current_energy
 

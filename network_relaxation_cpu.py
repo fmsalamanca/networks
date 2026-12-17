@@ -278,35 +278,59 @@ def func(
     return positions
 
 
-@numba.njit(error_model="numpy")
-def _analytical_step(
-    positions, connections, row_order, box, new_positions, row_displacements
+def _build_particle_row_indices(connections, n_particles):
+    sources = connections[:, 0]
+    ids = np.arange(n_particles)
+    first_row = np.searchsorted(sources, ids, side="left").astype(np.int32)
+    last_row  = np.searchsorted(sources, ids, side="right").astype(np.int32)
+    return first_row, last_row   # absent particles: first == last
+
+
+@numba.njit
+def _analytical_step_fixed(
+    positions,
+    connections,
+    box,
+    new_positions,
+    particle_displacements,
+    particle_first_row,
+    particle_last_row,
 ):
-    # Reads only old positions (Jacobi update), like the parallel GPU kernel.
-    for row_slot in range(row_order.shape[0]):
-        row = row_order[row_slot]
-        source = connections[row, 0]
-        pos0 = positions[source, 0]
-        pos1 = positions[source, 1]
-        pos2 = positions[source, 2]
+    """One Jacobi update per particle, summing all neighbor deltas."""
+    for particle in range(positions.shape[0]):
+        first = particle_first_row[particle]
+        last = particle_last_row[particle]
+
+        if first == last:
+            # Isolated particle: no bonds, stays put
+            new_positions[particle, 0] = positions[particle, 0]
+            new_positions[particle, 1] = positions[particle, 1]
+            new_positions[particle, 2] = positions[particle, 2]
+            particle_displacements[particle] = 0.0
+            continue
+
+        pos0 = positions[particle, 0]
+        pos1 = positions[particle, 1]
+        pos2 = positions[particle, 2]
         sum0 = 0.0
         sum1 = 0.0
         sum2 = 0.0
         neighbor_count = 0
 
-        for column in range(1, connections.shape[1]):
-            neighbor = connections[row, column]
-            if neighbor >= 0 and neighbor < positions.shape[0]:
-                delta0 = positions[neighbor, 0] - pos0
-                delta1 = positions[neighbor, 1] - pos1
-                delta2 = positions[neighbor, 2] - pos2
-                delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
-                delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
-                delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
-                sum0 += delta0
-                sum1 += delta1
-                sum2 += delta2
-                neighbor_count += int(source != neighbor)
+        for row in range(first, last):
+            for column in range(1, connections.shape[1]):
+                neighbor = connections[row, column]
+                if neighbor >= 0 and neighbor < positions.shape[0]:
+                    delta0 = positions[neighbor, 0] - pos0
+                    delta1 = positions[neighbor, 1] - pos1
+                    delta2 = positions[neighbor, 2] - pos2
+                    delta0 -= box[0] * math.floor(delta0 / box[0] + 0.5)
+                    delta1 -= box[1] * math.floor(delta1 / box[1] + 0.5)
+                    delta2 -= box[2] * math.floor(delta2 / box[2] + 0.5)
+                    sum0 += delta0
+                    sum1 += delta1
+                    sum2 += delta2
+                    neighbor_count += int(particle != neighbor)
 
         total_mass = neighbor_count + 1
         new0 = pos0 + sum0 / total_mass
@@ -315,16 +339,18 @@ def _analytical_step(
         new0 -= box[0] * math.floor(new0 / box[0])
         new1 -= box[1] * math.floor(new1 / box[1])
         new2 -= box[2] * math.floor(new2 / box[2])
-        new_positions[source, 0] = new0
-        new_positions[source, 1] = new1
-        new_positions[source, 2] = new2
+        new_positions[particle, 0] = new0
+        new_positions[particle, 1] = new1
+        new_positions[particle, 2] = new2
         move0 = new0 - pos0
         move1 = new1 - pos1
         move2 = new2 - pos2
         move0 -= box[0] * math.floor(move0 / box[0] + 0.5)
         move1 -= box[1] * math.floor(move1 / box[1] + 0.5)
         move2 -= box[2] * math.floor(move2 / box[2] + 0.5)
-        row_displacements[row] = math.sqrt(move0**2 + move1**2 + move2**2)
+        particle_displacements[particle] = math.sqrt(
+            move0**2 + move1**2 + move2**2
+        )
 
 
 def func_analytical(
@@ -346,20 +372,37 @@ def func_analytical(
     positions = np.ascontiguousarray(positions).copy()
     connections = np.ascontiguousarray(connections)
     box = np.ascontiguousarray(box)
+
+    # Ensure connections sorted by source
+    if not np.all(connections[:-1, 0] <= connections[1:, 0]):
+        connections = connections[np.lexsort(
+            (connections[:, 1], connections[:, 0])
+        )]
+
+    # Build per-particle row indices
+    n_particles = positions.shape[0]
+    first_row, last_row = _build_particle_row_indices(connections, n_particles)
+
+
     next_positions = np.empty_like(positions)
-    row_displacements = np.empty(connections.shape[0])
+    particle_displacements = np.empty(n_particles, dtype=np.float64)
 
     step = 0
     current_energy = _total_energy(positions, connections, box, N, b)
     max_displacement = 0.0
+
     while step < max_steps:
-        next_positions[:] = positions
-        row_order = np.random.permutation(connections.shape[0]).astype(np.int32)
-        _analytical_step(
-            positions, connections, row_order, box, next_positions, row_displacements
+        _analytical_step_fixed(
+            positions,
+            connections,
+            box,
+            next_positions,
+            particle_displacements,
+            first_row,
+            last_row,
         )
-        if np.all(np.isfinite(row_displacements)):
-            max_displacement = row_displacements.max()
+        if np.all(np.isfinite(particle_displacements)):
+            max_displacement = particle_displacements.max()
         else:
             max_displacement = np.inf
         current_energy = _total_energy(next_positions, connections, box, N, b)

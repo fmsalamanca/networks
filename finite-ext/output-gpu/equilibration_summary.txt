@@ -1,6 +1,6 @@
 f = 6
 N = 8.0
-run = finite-ext
+run = run00001
 g_bar = 0.8623638461326063
 g_ideal = 0.66666666666666663
 g_corrected = 0.55431375905615454

@@ -11,19 +11,19 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 import network_relaxation_gpu as relaxation
 
-
-OUTPUT_DIR = "output-gpu"
-BROKEN_CONNECTIONS_LOG = os.path.join(OUTPUT_DIR, "broken_connections.txt")
 BFM_DATA_DIR = os.path.abspath(
     os.environ.get(
         "BFM_DATA_DIR",
         os.path.join(os.path.dirname(__file__), "..", "force-balance"),
     )
 )
+OUTPUT_DIR = os.path.join(BFM_DATA_DIR, "output-gpu")
+BROKEN_CONNECTIONS_LOG = os.path.join(OUTPUT_DIR, "broken_connections.txt")
+
 BFM_EXTRACTED_TABLES_DIR = os.path.join(BFM_DATA_DIR, "extracted_tables")
-POSITIONS_FILE = "crosslinks-positions.txt"
-CONNECTIONS_FILE = "connected_xlinks.txt"
-SYSTEM_FILE = "system.txt"
+POSITIONS_FILE = os.path.join(BFM_DATA_DIR, "crosslinks-positions.txt")
+CONNECTIONS_FILE = os.path.join(BFM_DATA_DIR, "connected_xlinks.txt")
+SYSTEM_FILE = os.path.join(BFM_DATA_DIR, "system.txt")
 BFM_DISTANCE_TABLE_FILE = os.path.join(
     BFM_EXTRACTED_TABLES_DIR, "crosslink_squared_distances.txt"
 )
@@ -660,7 +660,7 @@ print(
     f"(ideal chain model with f = {f})"
 )
 
-run_name = os.path.basename(os.path.normpath(os.getcwd()))
+run_name = os.path.basename(os.path.normpath(BFM_DATA_DIR))
 total_squared_distances = float(np.sum(bond_lengths_squared))
 with open(os.path.join(OUTPUT_DIR, "equilibration_summary.txt"), "w") as summary_file:
     summary_file.write(f"f = {f}\n")
