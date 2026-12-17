@@ -2,11 +2,17 @@ import argparse
 from datetime import datetime
 import json
 import re
+import sys
 from pathlib import Path
 from time import monotonic
 from typing import Callable
 
 import numpy as np
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+import network_relaxation_gpu as relaxation
 
 
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
@@ -632,12 +638,34 @@ def get_correction_denominator(functionality: int, chain_length: int) -> float:
     return denominator
 
 
+def compute_bb_force(normalized_extension: np.ndarray) -> np.ndarray:
+    normalized_extension = np.asarray(normalized_extension, dtype=np.float64)
+    if (
+        not np.isfinite(normalized_extension).all()
+        or np.any(normalized_extension < 0)
+        or np.any(normalized_extension >= 1)
+    ):
+        raise ValueError("Normalized extensions must be finite and in [0, 1).")
+
+    b = relaxation.COMMON_RELAXATION_B
+    low_extension = normalized_extension < 0.843951
+    force = np.empty_like(normalized_extension)
+    force[low_extension] = (
+        1.31446 * np.tan(1.58986 * normalized_extension[low_extension])
+        + 0.91209 * normalized_extension[low_extension]
+    ) / b
+    force[~low_extension] = 1 / (
+        b * (1 - normalized_extension[~low_extension])
+    )
+    return force
+
+
 def compute_gamma(
     chain_r_squared: np.ndarray,
     total_chain_count: int,
     functionality: int,
     chain_length: int,
-) -> tuple[float, float, float, float, float]:
+) -> tuple[float, float, float, float, float, float]:
     if chain_r_squared.shape != (total_chain_count,):
         raise ValueError("r_j^2 values must include every chain.")
     if total_chain_count <= 0:
@@ -654,7 +682,21 @@ def compute_gamma(
     e_j = chain_r_squared / r_f_squared
     gamma = float(np.sum(e_j) / total_chain_count)
     gamma_ideal = (functionality - 2) / functionality
-    return gamma, gamma_ideal, gamma / gamma_ideal, denominator, r_f_squared
+
+    normalized_extension = np.sqrt(chain_r_squared) / (
+        relaxation.COMMON_RELAXATION_B * segment_count
+    )
+    e_jbb = compute_bb_force(normalized_extension)
+    gamma_bb = float(np.sum(e_jbb) / total_chain_count)
+
+    return (
+        gamma,
+        gamma_ideal,
+        gamma / gamma_ideal,
+        gamma_bb / gamma_ideal,
+        denominator,
+        r_f_squared,
+    )
 
 
 def load_avpos_data(
@@ -701,6 +743,7 @@ def write_gamma_output(
     gamma: float,
     gamma_ideal: float,
     gamma_over_ideal: float,
+    gamma_bb_over_ideal: float,
 ) -> None:
     frame_count_value = frame_count if frame_count is not None else -1
     output = np.array(
@@ -715,6 +758,7 @@ def write_gamma_output(
             gamma,
             gamma_ideal,
             gamma_over_ideal,
+            gamma_bb_over_ideal,
         ]],
         dtype=np.float64,
     )
@@ -723,12 +767,12 @@ def write_gamma_output(
         output,
         fmt=[
             "%d", "%d", "%d", "%.17g", "%.17g", "%d", "%d",
-            "%.17g", "%.17g", "%.17g",
+            "%.17g", "%.17g", "%.17g", "%.17g",
         ],
         header=(
             "functionality chain_length segment_count correction_denominator "
             "r_f_squared chain_count frame_count(-1=unknown) gamma "
-            "gamma_ideal gamma_over_gamma_ideal"
+            "gamma_ideal gamma_over_gamma_ideal gamma_bb_over_gamma_ideal"
         ),
     )
     log(f"Saved gamma to {output_path}.")
@@ -885,6 +929,7 @@ def main(
         gamma,
         gamma_ideal,
         gamma_over_ideal,
+        gamma_bb_over_ideal,
         correction_denominator,
         r_f_squared,
     ) = compute_gamma(
@@ -904,6 +949,7 @@ def main(
         gamma,
         gamma_ideal,
         gamma_over_ideal,
+        gamma_bb_over_ideal,
     )
     log(
         f"Network f={functionality}, chain_length={chain_length}, "
@@ -912,6 +958,7 @@ def main(
         f"r_f^2={r_f_squared:g}, gamma={gamma:.12g}, "
         f"gamma_ideal={gamma_ideal:.12g}, "
         f"gamma/gamma_ideal={gamma_over_ideal:.12g}, "
+        f"gamma_bb/gamma_ideal={gamma_bb_over_ideal:.12g}, "
         f"frames={frame_count if frame_count is not None else 'unknown'}."
     )
     if using_existing_avpos:
