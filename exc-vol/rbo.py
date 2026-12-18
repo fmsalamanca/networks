@@ -27,6 +27,11 @@ CORRECTION_DENOMINATORS_FILE = (
 CHAIN_LENGTH = 8
 PROGRESS_INTERVAL_FRAMES = 100
 
+# Boyce-Bergstrom approximation of the inverse Langevin function
+# (same constants as BB() in network_relaxation_gpu.py).
+BB_X0, BB_A, BB_C, BB_D = 0.843951, 1.31446, 1.58986, 0.91209
+BB_SLOPE = BB_A * BB_C + BB_D  # small-x slope of the approximation (~3.002)
+
 HEADER_RE = re.compile(rb"^#?!\s*([^=]+?)\s*=\s*(.*?)\s*$")
 BOND_RE = re.compile(rb"^\s*(\d+)\s+(\d+)\s*$")
 VECTOR_RE = re.compile(rb"^\s*(-?\d+)\s+(-?\d+)\s+(-?\d+):(\d+)\s*$")
@@ -473,12 +478,42 @@ def write_avpos_output(
     )
 
 
+def compute_contour_lengths(
+    mean_positions: np.ndarray,
+    endpoint_crosslinkers: np.ndarray,
+    complete_chains: np.ndarray,
+    chain_length: int,
+    box: np.ndarray,
+    periodic: np.ndarray,
+) -> np.ndarray:
+    """Sum of |time-averaged bond vector| over the N+1 bonds of each complete chain.
+
+    Path: crosslinker -> chain monomers 1..chain_length -> crosslinker.
+    The returned array is aligned with np.flatnonzero(complete_chains).
+    """
+    chain_idx = np.flatnonzero(complete_chains)
+    monomers = chain_idx[:, None] * chain_length + np.arange(chain_length)[None, :]
+    path = np.concatenate(
+        (
+            endpoint_crosslinkers[chain_idx, 0:1] - 1,
+            monomers,
+            endpoint_crosslinkers[chain_idx, 1:2] - 1,
+        ),
+        axis=1,
+    )  # (chains, chain_length + 2) 0-based point ids -> chain_length + 1 bonds
+    bonds = mean_positions[path[:, 1:]] - mean_positions[path[:, :-1]]
+    for axis in range(3):
+        if periodic[axis]:
+            bonds[..., axis] -= box[axis] * np.round(bonds[..., axis] / box[axis])
+    return np.linalg.norm(bonds, axis=2).sum(axis=1)
+
+
 def compute_chain_r_squared(
     mean_positions: np.ndarray,
     endpoint_bonds: np.ndarray,
     metadata: dict[str, str],
     chain_length: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
     if mean_positions.ndim != 2 or mean_positions.shape[1] != 3:
         raise ValueError("Mean monomer positions must have shape (monomers, 3).")
     if endpoint_bonds.ndim != 2 or endpoint_bonds.shape[1] != 2:
@@ -558,11 +593,25 @@ def compute_chain_r_squared(
     chain_r_squared = np.zeros(chain_count, dtype=np.float64)
     chain_vectors[complete_chains] = complete_vectors
     chain_r_squared[complete_chains] = complete_r_squared
+
+    # Contour length: sum of the magnitudes of the time-averaged bond vectors.
+    contour = compute_contour_lengths(
+        mean_positions,
+        endpoint_crosslinkers,
+        complete_chains,
+        chain_length,
+        box,
+        periodic,
+    )
+    chain_contour_squared = np.zeros(chain_count, dtype=np.float64)
+    chain_contour_squared[complete_chains] = contour**2
+
     chain_ids = np.arange(1, chain_count + 1)
     return (
         chain_ids,
         chain_vectors,
         chain_r_squared,
+        chain_contour_squared,
         chain_count,
         complete_chain_count,
     )
@@ -638,65 +687,92 @@ def get_correction_denominator(functionality: int, chain_length: int) -> float:
     return denominator
 
 
-def compute_bb_force(normalized_extension: np.ndarray) -> np.ndarray:
-    normalized_extension = np.asarray(normalized_extension, dtype=np.float64)
-    if (
-        not np.isfinite(normalized_extension).all()
-        or np.any(normalized_extension < 0)
-        or np.any(normalized_extension >= 1)
-    ):
-        raise ValueError("Normalized extensions must be finite and in [0, 1).")
+def bb_langevin_integral(x: np.ndarray) -> np.ndarray:
+    """I(x) = integral_0^x of the BB inverse-Langevin approximation (no 1/b factor).
 
-    b = relaxation.COMMON_RELAXATION_B
-    low_extension = normalized_extension < 0.843951
-    force = np.empty_like(normalized_extension)
-    force[low_extension] = (
-        1.31446 * np.tan(1.58986 * normalized_extension[low_extension])
-        + 0.91209 * normalized_extension[low_extension]
-    ) / b
-    force[~low_extension] = 1 / (
-        b * (1 - normalized_extension[~low_extension])
+    Low branch  (x < BB_X0): A*tan(C*u) + D*u   -> -A/C*ln(cos(C*x)) + D*x^2/2
+    High branch (x >= BB_X0): 1/(1-u)          -> continued from BB_X0 with -ln((1-x)/(1-X0))
+    """
+    x = np.asarray(x, dtype=np.float64)
+    invalid = ~np.isfinite(x) | (x < 0) | (x >= 1)
+    if np.any(invalid):
+        raise ValueError(
+            f"Normalized extensions must be finite and in [0, 1); "
+            f"{int(np.count_nonzero(invalid))} chains violate this "
+            f"(max x = {np.nanmax(x):.4f})."
+        )
+
+    def low(u):
+        return -BB_A / BB_C * np.log(np.cos(BB_C * u)) + BB_D * u**2 / 2
+
+    x_low = np.minimum(x, BB_X0)
+    x_high = np.maximum(x, BB_X0)
+    return np.where(
+        x < BB_X0,
+        low(x_low),
+        low(BB_X0) - np.log((1.0 - x_high) / (1.0 - BB_X0)),
     )
-    return force
 
 
 def compute_gamma(
     chain_r_squared: np.ndarray,
+    chain_contour_squared: np.ndarray,
     total_chain_count: int,
     functionality: int,
     chain_length: int,
-) -> tuple[float, float, float, float, float, float]:
-    if chain_r_squared.shape != (total_chain_count,):
-        raise ValueError("r_j^2 values must include every chain.")
+) -> dict:
+    for name, values in (
+        ("r_j^2", chain_r_squared),
+        ("contour^2", chain_contour_squared),
+    ):
+        if values.shape != (total_chain_count,):
+            raise ValueError(f"{name} values must include every chain.")
+        if not np.isfinite(values).all() or np.any(values < 0):
+            raise ValueError(f"{name} values must be finite and nonnegative.")
     if total_chain_count <= 0:
         raise ValueError("The total chain count must be positive.")
-    if not np.isfinite(chain_r_squared).all() or np.any(chain_r_squared < 0):
-        raise ValueError("r_j^2 values must be finite and nonnegative.")
     if functionality <= 2:
         raise ValueError("gamma_ideal must be positive for functionality > 2.")
+    # The contour length cannot be shorter than the end-to-end distance.
+    if np.any(chain_contour_squared < chain_r_squared * (1 - 1e-9)):
+        raise ValueError(
+            "Contour length is shorter than the end-to-end distance for some chains."
+        )
 
     denominator = get_correction_denominator(functionality, chain_length)
     segment_count = chain_length + 1
-    # This is equivalent to g_bar * b^2 / denominator in the relaxation code.
+    # Reference size R_f^2; equivalent to g_bar * b^2 / denominator in the relaxation code.
     r_f_squared = segment_count * denominator
-    e_j = chain_r_squared / r_f_squared
-    gamma = float(np.sum(e_j) / total_chain_count)
+    # Maximum extension R_max = b (N + 1), the scale of the inverse Langevin function.
+    r_max = relaxation.COMMON_RELAXATION_B * segment_count
     gamma_ideal = (functionality - 2) / functionality
 
-    normalized_extension = np.sqrt(chain_r_squared) / (
-        relaxation.COMMON_RELAXATION_B * segment_count
-    )
-    e_jbb = compute_bb_force(normalized_extension)
-    gamma_bb = float(np.sum(e_jbb) / total_chain_count)
+    def estimators(r_squared: np.ndarray) -> tuple[float, float]:
+        # Gaussian: eps_j = R_j^2 / R_f^2
+        eps = r_squared / r_f_squared
+        # Finite extensibility: integrate the BB force up to the extension and
+        # normalise so that it reduces to R_j^2 / R_f^2 for small R_j.
+        x = np.sqrt(r_squared) / r_max
+        eps_bb = (2.0 / BB_SLOPE) * r_max**2 * bb_langevin_integral(x) / r_f_squared
+        return (
+            float(eps.sum() / total_chain_count),
+            float(eps_bb.sum() / total_chain_count),
+        )
 
-    return (
-        gamma,
-        gamma_ideal,
-        gamma / gamma_ideal,
-        gamma_bb / gamma_ideal,
-        denominator,
-        r_f_squared,
-    )
+    gamma_e2e, gamma_bb_e2e = estimators(chain_r_squared)
+    # "RBO estimate": contour length + finite extensibility.
+    gamma_contour, gamma_bb_contour = estimators(chain_contour_squared)
+
+    return {
+        "denominator": denominator,
+        "r_f_squared": r_f_squared,
+        "gamma_ideal": gamma_ideal,
+        "gamma": gamma_contour,
+        "gamma_over_ideal": gamma_contour / gamma_ideal,
+        "gamma_bb_over_ideal": gamma_bb_contour / gamma_ideal,
+        "gamma_e2e_over_ideal": gamma_e2e / gamma_ideal,
+        "gamma_bb_e2e_over_ideal": gamma_bb_e2e / gamma_ideal,
+    }
 
 
 def load_avpos_data(
@@ -736,43 +812,38 @@ def write_gamma_output(
     output_path: Path,
     functionality: int,
     chain_length: int,
-    correction_denominator: float,
-    r_f_squared: float,
     total_chain_count: int,
     frame_count: int | None,
-    gamma: float,
-    gamma_ideal: float,
-    gamma_over_ideal: float,
-    gamma_bb_over_ideal: float,
+    result: dict,
 ) -> None:
-    frame_count_value = frame_count if frame_count is not None else -1
     output = np.array(
         [[
             functionality,
             chain_length,
             chain_length + 1,
-            correction_denominator,
-            r_f_squared,
+            result["denominator"],
+            result["r_f_squared"],
             total_chain_count,
-            frame_count_value,
-            gamma,
-            gamma_ideal,
-            gamma_over_ideal,
-            gamma_bb_over_ideal,
+            frame_count if frame_count is not None else -1,
+            result["gamma"],
+            result["gamma_ideal"],
+            result["gamma_over_ideal"],
+            result["gamma_bb_over_ideal"],
+            result["gamma_e2e_over_ideal"],
+            result["gamma_bb_e2e_over_ideal"],
         ]],
         dtype=np.float64,
     )
     np.savetxt(
         output_path,
         output,
-        fmt=[
-            "%d", "%d", "%d", "%.17g", "%.17g", "%d", "%d",
-            "%.17g", "%.17g", "%.17g", "%.17g",
-        ],
+        fmt=["%d", "%d", "%d", "%.17g", "%.17g", "%d", "%d"] + ["%.17g"] * 6,
         header=(
             "functionality chain_length segment_count correction_denominator "
-            "r_f_squared chain_count frame_count(-1=unknown) gamma "
-            "gamma_ideal gamma_over_gamma_ideal gamma_bb_over_gamma_ideal"
+            "r_f_squared chain_count frame_count(-1=unknown) gamma(contour) "
+            "gamma_ideal gamma_over_gamma_ideal(contour) "
+            "gamma_bb_over_gamma_ideal(contour+FE=RBO_estimate) "
+            "gamma_e2e_over_gamma_ideal gamma_bb_e2e_over_gamma_ideal"
         ),
     )
     log(f"Saved gamma to {output_path}.")
@@ -899,6 +970,7 @@ def main(
         chain_ids,
         chain_vectors,
         chain_r_squared,
+        chain_contour_squared,
         total_chain_count,
         complete_chain_count,
     ) = compute_chain_r_squared(
@@ -925,15 +997,9 @@ def main(
             monomer_count,
             chain_length,
         )
-    (
-        gamma,
-        gamma_ideal,
-        gamma_over_ideal,
-        gamma_bb_over_ideal,
-        correction_denominator,
-        r_f_squared,
-    ) = compute_gamma(
+    result = compute_gamma(
         chain_r_squared,
+        chain_contour_squared,
         total_chain_count,
         functionality,
         chain_length,
@@ -942,23 +1008,21 @@ def main(
         gamma_output_file,
         functionality,
         chain_length,
-        correction_denominator,
-        r_f_squared,
         total_chain_count,
         frame_count,
-        gamma,
-        gamma_ideal,
-        gamma_over_ideal,
-        gamma_bb_over_ideal,
+        result,
     )
     log(
         f"Network f={functionality}, chain_length={chain_length}, "
         f"N={chain_length + 1}, "
-        f"correction denominator={correction_denominator:g}, "
-        f"r_f^2={r_f_squared:g}, gamma={gamma:.12g}, "
-        f"gamma_ideal={gamma_ideal:.12g}, "
-        f"gamma/gamma_ideal={gamma_over_ideal:.12g}, "
-        f"gamma_bb/gamma_ideal={gamma_bb_over_ideal:.12g}, "
+        f"correction denominator={result['denominator']:g}, "
+        f"r_f^2={result['r_f_squared']:g}, gamma={result['gamma']:.12g}, "
+        f"gamma_ideal={result['gamma_ideal']:.12g}, "
+        f"gamma/gamma_ideal={result['gamma_over_ideal']:.12g}, "
+        f"gamma_bb/gamma_ideal={result['gamma_bb_over_ideal']:.12g}, "
+        f"gamma_bb/gamma={result['gamma_bb_over_ideal'] / result['gamma_over_ideal']:.6g}, "
+        f"e2e gamma/gamma_ideal={result['gamma_e2e_over_ideal']:.12g}, "
+        f"e2e gamma_bb/gamma_ideal={result['gamma_bb_e2e_over_ideal']:.12g}, "
         f"frames={frame_count if frame_count is not None else 'unknown'}."
     )
     if using_existing_avpos:
